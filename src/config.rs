@@ -1,5 +1,7 @@
 //! The settings file (TOML). `kv-cache-lru.example.toml` shows every setting with its default.
 
+use crate::blocks::cut;
+use crate::blocks::press::Compression;
 use crate::policy::{LEVELS, Policy};
 use crate::units::{Size, Span};
 use serde::Deserialize;
@@ -21,6 +23,12 @@ pub struct Config {
     pub half_life: Span,
     /// Age at which what is in RAM is copied lower, so that leaving RAM costs nothing and a crash loses little.
     pub write_after: Span,
+    /// Average size of the blocks that contents are cut in.
+    pub block: Size,
+    /// For every level that does not choose its own.
+    pub compression: Compression,
+    /// Smaller contents are not compressed.
+    pub compress_from: Size,
     pub ram: Ram,
     pub disk: Option<Disk>,
     pub s3: Option<S3>,
@@ -33,6 +41,8 @@ pub struct Ram {
     pub max: Size,
     pub idle: Span,
     pub min_tokens: u64,
+    pub compression: Option<Compression>,
+    pub compress_from: Option<Size>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -44,6 +54,8 @@ pub struct Disk {
     pub min_gain: f64,
     /// Free space always left to the rest of the machine.
     pub min_free: Size,
+    pub compression: Option<Compression>,
+    pub compress_from: Option<Size>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -61,6 +73,8 @@ pub struct S3 {
     pub min_gain: f64,
     /// `false` allows contents in clear when `KV_CACHE_LRU_KEY` is not set.
     pub encrypt: bool,
+    pub compression: Option<Compression>,
+    pub compress_from: Option<Size>,
 }
 
 /// How long a user's context is sure to stay, in RAM or lower.
@@ -84,6 +98,9 @@ impl Default for Config {
             max_age: Span(30 * DAY),
             half_life: Span(600_000),
             write_after: Span(10_000),
+            block: Size(16 << 10),
+            compression: Compression::None,
+            compress_from: Size(16 << 20),
             ram: Ram::default(),
             disk: None,
             s3: None,
@@ -94,7 +111,7 @@ impl Default for Config {
 
 impl Default for Ram {
     fn default() -> Self {
-        Ram { max: Size(8 << 30), idle: Span(DAY / 24), min_tokens: 0 }
+        Ram { max: Size(8 << 30), idle: Span(DAY / 24), min_tokens: 0, compression: None, compress_from: None }
     }
 }
 
@@ -106,6 +123,8 @@ impl Default for Disk {
             min_tokens: 1024,
             min_gain: 2.0,
             min_free: Size(20 << 30),
+            compression: None,
+            compress_from: None,
         }
     }
 }
@@ -122,6 +141,8 @@ impl Default for S3 {
             min_tokens: 1024,
             min_gain: 2.0,
             encrypt: true,
+            compression: None,
+            compress_from: None,
         }
     }
 }
@@ -149,6 +170,9 @@ impl Config {
         if gains.iter().flatten().any(|gain| !gain.is_finite() || *gain < 0.0) {
             return Err("min_gain must be a positive number".into());
         }
+        if !cut::AVERAGES.contains(&self.block.0) {
+            return Err("block must be between 4KiB and 256KiB".into());
+        }
         if !(0.0..=1.0).contains(&self.guarantee.share) {
             return Err("guarantee.share must be between 0 and 1".into());
         }
@@ -163,23 +187,31 @@ impl Config {
 
     /// The rules of each level, in the order of `Level::ALL`.
     pub fn policies(&self) -> [Policy; LEVELS] {
+        // what a level does not choose follows the general settings
+        let level = |compression: Option<Compression>, compress_from: Option<Size>| Policy {
+            compression: compression.unwrap_or(self.compression),
+            compress_from: compress_from.unwrap_or(self.compress_from).0,
+            ..Policy::UNUSED
+        };
         let ram = Policy {
             max: self.ram.max.0,
             idle: self.ram.idle.0,
             min_tokens: self.ram.min_tokens,
-            min_gain: 0.0,
+            ..level(self.ram.compression, self.ram.compress_from)
         };
         let disk = self.disk.as_ref().map_or(Policy::UNUSED, |disk| Policy {
             max: disk.max.0,
             idle: disk.idle.0,
             min_tokens: disk.min_tokens,
             min_gain: disk.min_gain,
+            ..level(disk.compression, disk.compress_from)
         });
         let s3 = self.s3.as_ref().map_or(Policy::UNUSED, |s3| Policy {
             max: s3.max.0,
             idle: s3.idle.0,
             min_tokens: s3.min_tokens,
             min_gain: s3.min_gain,
+            ..level(s3.compression, s3.compress_from)
         });
         [ram, disk, s3]
     }
@@ -204,8 +236,18 @@ mod tests {
     }
 
     #[test]
+    fn a_level_compresses_as_all_do_unless_it_says_otherwise() {
+        let text = "compression = \"zstd\"\ncompress_from = \"1MiB\"
+            [ram]\ncompression = \"none\"\n[disk]\n[s3]\nbucket = \"b\"\ncompression = \"zstd:9\"\ncompress_from = \"0B\"";
+        let levels = Config::parse(text).unwrap().policies().map(|level| (level.compression, level.compress_from));
+        assert_eq!(levels, [(Compression::None, 1 << 20), (Compression::Zstd(1), 1 << 20), (Compression::Zstd(9), 0)]);
+    }
+
+    #[test]
     fn refuses_what_cannot_hold() {
         for text in [
+            "block = \"1KiB\"",
+            "compression = \"gzip\"",
             "[ram]\nmaximum = \"1GiB\"",
             "[disk]\nmin_gain = -1.0",
             "[guarantee]\nshare = 1.5",

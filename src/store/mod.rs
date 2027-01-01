@@ -1,8 +1,11 @@
-//! The entries of every engine and where they are. The requests of the engines end here; `room.rs` decides what leaves
-//! a level, `moves.rs` carries the contents between levels, `cleaner.rs` applies the durations.
+//! The entries of every engine and where they are. The requests of the engines end here; `contents.rs` cuts what they
+//! bring and gives what they ask for, `room.rs` decides what leaves a level, `moves.rs` carries the contents
+//! between levels, `packs.rs` keeps the files of those outside RAM, `cleaner.rs` applies the durations.
 
 mod cleaner;
+mod contents;
 mod moves;
+mod packs;
 mod room;
 mod start;
 mod stats;
@@ -10,21 +13,22 @@ mod stats;
 pub use start::Tiers;
 pub use stats::{LevelStats, Stats};
 
+use crate::blocks::table::Table;
 use crate::config::Config;
-use crate::digest;
-use crate::index::{Copies, Entry, Index, Presence};
+use crate::digest::{self, Prefixes};
+use crate::index::{Copies, Entry, Index, Point, Presence};
 use crate::meta::Meta;
 use crate::metrics::Metrics;
 use crate::policy::{LEVELS, Level, Policy, score_after_use};
 use crate::speed::Speed;
 use crate::tiers::seal::Seal;
 use crate::tiers::{Id, Tier, ram};
-use moves::Lower;
+use moves::{Lower, Move};
 use std::collections::HashMap;
 use std::fs::File;
-use std::io;
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Milliseconds since 1970; tests bring their own.
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -36,6 +40,8 @@ pub struct Store {
     config: Config,
     policies: [Policy; LEVELS],
     lower: [Option<Lower>; LEVELS],
+    /// The packs to write again at each level. Apart from the other moves: those can wait for the room that these give.
+    rewrites: [Option<Sender<Move>>; LEVELS],
     seal: Seal,
     clock: Clock,
     state: Mutex<State>,
@@ -43,7 +49,7 @@ pub struct Store {
     changed: Condvar,
     threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
     /// The cleaner runs as long as this sender is there.
-    cleaner: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    cleaner: Mutex<Option<Sender<()>>>,
     pub metrics: Metrics,
     /// Held as long as the store is: two daemons over one folder would delete each other's contents.
     _lock: File,
@@ -51,15 +57,22 @@ pub struct Store {
 
 struct State {
     index: Index,
+    table: Table,
     meta: Meta,
-    /// Bytes at each level, reservations and contents on their way included.
-    used: [u64; LEVELS],
+    /// Bytes of each level that are given and not taken yet: reservations, and blocks on their way.
+    promised: [u64; LEVELS],
     speeds: [Speed; LEVELS],
     /// Until when a level is left alone after a failure.
     closed_until: [u64; LEVELS],
     reserved: HashMap<Id, (File, u64)>,
-    /// Contents queued or on their way.
+    /// Contents and packs queued or on their way.
     moves: usize,
+}
+
+impl State {
+    fn used(&self, level: Level) -> u64 {
+        self.table.bytes(level) + self.promised[level as usize]
+    }
 }
 
 /// A context an engine wants to keep, once its content is written.
@@ -104,7 +117,7 @@ pub struct Found {
 
 #[derive(Debug)]
 pub enum Content {
-    Ready(File, u64),
+    Ready(Arc<File>, u64),
     Coming,
     Gone,
 }
@@ -138,12 +151,12 @@ impl Store {
         if !roomy {
             return refuse(Refusal::NoRoom, "no room");
         }
-        state.used[0] += bytes;
+        state.promised[0] += bytes;
         drop(state);
         let allocated = ram::allocate(bytes).and_then(|file| Ok((file.try_clone()?, file)));
         let mut state = self.lock();
         let Ok((shared, file)) = allocated else {
-            state.used[0] -= bytes;
+            state.promised[0] -= bytes;
             return refuse(Refusal::NoRoom, "no memory");
         };
         let id = loop {
@@ -160,7 +173,7 @@ impl Store {
     pub fn release(&self, id: Id) {
         let mut state = self.lock();
         if let Some((_, bytes)) = state.reserved.remove(&id) {
-            state.used[0] -= bytes;
+            state.promised[0] -= bytes;
             self.changed.notify_all();
         }
     }
@@ -168,33 +181,27 @@ impl Store {
     /// The content is written: keeps it as the state after `tokens`. Returns until when it is guaranteed (0: it is not).
     pub fn commit(&self, id: Id, put: Put, tokens: &[u8]) -> Result<u64, Refusal> {
         let length = (tokens.len() / digest::TOKEN_BYTES) as u64;
-        let (content, bytes) = {
-            let state = self.lock();
-            let Some((file, bytes)) = state.reserved.get(&id) else { return Err(Refusal::Invalid) };
-            (file.try_clone().map_err(|_| Refusal::NoRoom)?, *bytes)
-        };
-        let (Ok(checksum), Some(points)) = (ram::checksum(&content, bytes), points(&put, length)) else {
+        let Some(points) = points(&put, length) else {
             self.release(id);
             return Err(Refusal::Invalid);
         };
-        let known = self.lock().index.positions(&put.space, 1..=length);
-        let mut positions: Vec<u64> = points.iter().chain(&known).copied().collect();
-        positions.sort_unstable();
-        positions.dedup();
-        let digests: HashMap<u64, _> = positions.iter().copied().zip(digest::prefixes(tokens, &positions)).collect();
+        let Some((written, bytes)) = self.lock().reserved.remove(&id) else { return Err(Refusal::Invalid) };
+        let (blocks, whole) = self.take_in(&written, bytes).map_err(|_| Refusal::Invalid)?;
+        let prefixes = Prefixes::new(tokens);
+        let files = prefixes.files();
+        let point = |position| Point { position, digest: prefixes.at(position), file: files[(position / digest::FILE) as usize] };
 
         let now = (self.clock)();
-        let mut state = self.lock();
-        let Some((file, _)) = state.reserved.remove(&id) else { return Err(Refusal::Invalid) };
         let mut entry = Entry {
             // a start many have in common belongs to nobody
             owner: if put.shared { String::new() } else { digest::owner(&put.owner) },
             shared: put.shared,
             tokens: length,
             turn: put.turn.unwrap_or(length),
-            points: points.iter().map(|position| (*position, digests[position])).collect(),
+            points: points.into_iter().map(point).collect(),
             bytes,
-            checksum,
+            blocks: blocks.into(),
+            whole,
             read_seconds: put.read_seconds,
             created: now,
             used: now,
@@ -202,23 +209,25 @@ impl Store {
             kept_until: 0,
             home: Level::Ram,
             copies: Copies::NONE,
-            content: Some(Arc::new(file)),
             leaving: None,
+            next_try: 0,
             late: false,
             space: put.space,
         };
         entry.copies[Level::Ram] = Presence::Present;
+        let mut state = self.lock();
         // the earlier states of this conversation, or the same common start: their uses and their guarantee pass on
-        let mut before = None;
-        for (position, digest) in &digests {
-            for other in state.index.holders(&entry.space, *position, digest).to_vec() {
-                let Some(old) = state.index.get(other) else { continue };
+        let (mut earlier, mut before, mut lower) = (Vec::new(), None, false);
+        for position in state.index.positions(&entry.space, &files, 1..=length) {
+            for other in state.index.holders(&entry.space, &prefixes.at(position)) {
+                let Some(old) = state.index.get(*other) else { continue };
                 let same_kind = old.shared == entry.shared && (!entry.shared || old.tokens == entry.tokens);
-                if old.turn == *position && old.owner == entry.owner && same_kind {
+                if old.turn == position && old.owner == entry.owner && same_kind {
                     before = Some(old.score.max(before.unwrap_or(f64::MIN)));
                     entry.kept_until = entry.kept_until.max(old.kept_until);
                     entry.home = entry.home.max(old.home);
-                    self.delete(&mut state, other, "replaced");
+                    lower |= Level::Ram.below().iter().any(|level| old.copies[*level] != Presence::Absent);
+                    earlier.push(*other);
                 }
             }
         }
@@ -227,23 +236,32 @@ impl Store {
             entry.kept_until = 0;
         }
         state.index.insert(id, entry);
+        if lower {
+            // before they go: it only has to bring what they do not have there
+            self.copy_lower(&mut state, id, now);
+        }
+        for old in earlier {
+            self.delete(&mut state, old, "replaced");
+        }
         let kept_until = self.guarantee(&mut state, id, put.keep, now);
         if kept_until > now {
             self.copy_lower(&mut state, id, now);
         }
+        self.changed.notify_all();
         Ok(kept_until)
     }
 
     /// The stored state that saves the most time for this prompt, if any. Outside RAM, it starts to come back.
     pub fn find(&self, ask: &Ask, tokens: &[u8]) -> Option<Found> {
         let limit = ask.limit.min((tokens.len() / digest::TOKEN_BYTES) as u64);
-        let positions = self.lock().index.positions(&ask.space, ask.floor + 1..=limit);
-        let digests = digest::prefixes(tokens, &positions);
+        let prefixes = Prefixes::new(tokens);
+        let positions = self.lock().index.positions(&ask.space, &prefixes.files(), ask.floor + 1..=limit);
+        let digests: Vec<_> = positions.iter().map(|position| prefixes.at(*position)).collect();
         let now = (self.clock)();
         let mut state = self.lock();
         let mut best: Option<(f64, Found)> = None;
         for (position, digest) in positions.iter().zip(&digests) {
-            for id in state.index.holders(&ask.space, *position, digest) {
+            for id in state.index.holders(&ask.space, digest) {
                 let Some(entry) = state.index.get(*id) else { continue };
                 let Some((level, wait)) = self.reach(&state, entry, now) else { continue };
                 let saved = (position - ask.floor) as f64 / ask.tokens_per_second.max(1e-9) - wait;
@@ -252,10 +270,15 @@ impl Store {
                 }
             }
         }
-        let Some((saved, found)) = best else {
+        let Some((_, mut found)) = best else {
             self.metrics.misses.inc();
             return None;
         };
+        if let Some(entry) = state.index.get(found.id).filter(|_| found.level != Level::Ram) {
+            // blocks of others that are in RAM do not have to come
+            found.wait = state.speeds[found.level as usize].seconds(self.need(&state, Level::Ram, &entry.blocks));
+        }
+        let saved = (found.at - ask.floor) as f64 / ask.tokens_per_second.max(1e-9) - found.wait;
         self.metrics.hits.with_label_values(&[found.level.name()]).inc();
         self.metrics.hit_tokens.with_label_values(&[found.level.name()]).inc_by(found.at - ask.floor);
         self.metrics.saved_seconds.inc_by(saved);
@@ -265,32 +288,11 @@ impl Store {
             entry.late = true;
             entry.leaving = None;
             if entry.copies[Level::Ram] == Presence::Absent {
-                entry.copies[Level::Ram] = Presence::Arriving;
                 self.queue_load(&mut state, found.level, found.id);
             }
         }
         self.guarantee(&mut state, found.id, ask.keep, now);
         Some(found)
-    }
-
-    /// The content of a found state, once it is in RAM; waits for it `patience` at most.
-    pub fn content(&self, id: Id, patience: Duration) -> io::Result<Content> {
-        let deadline = Instant::now() + patience;
-        let mut state = self.lock();
-        loop {
-            let Some(entry) = state.index.get(id) else { return Ok(Content::Gone) };
-            if let Some(content) = &entry.content {
-                return Ok(Content::Ready(ram::read_only(content)?, entry.bytes));
-            }
-            if entry.copies[Level::Ram] == Presence::Absent {
-                return Ok(Content::Gone);
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Ok(Content::Coming);
-            }
-            state = self.changed.wait_timeout(state, left).unwrap_or_else(PoisonError::into_inner).0;
-        }
     }
 
     /// Deletes every context of a user, guaranteed or not.
@@ -300,7 +302,7 @@ impl Store {
         let theirs: Vec<Id> =
             state.index.iter().filter(|(_, entry)| !owner.is_empty() && entry.owner == owner).map(|(id, _)| id).collect();
         for id in &theirs {
-            self.delete(&mut state, *id, "asked");
+            self.delete(&mut state, *id, room::ASKED);
         }
         theirs.len()
     }

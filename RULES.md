@@ -42,18 +42,31 @@ A refusal answers `refused`: `too short`, `too large`, `no room` or `invalid req
 
 - Treat every answer but `ready` as "not kept" and read the prompt. Without the daemon, an engine serves as if nothing were kept.
 - Check a content before it uses it (its format, its tokens), as it would a file.
-- Write the content in the reserved file before `commit`. A ticket belongs to its connection: closed, its room is given back.
+- Write the content in the reserved file, and unmap it, before `commit`: from then on nobody can change it. One that is still mapped for
+  writing is copied. A ticket belongs to its connection: closed, its room is given back.
+- To share blocks, write what two contexts have in common as the same bytes in the same order, about 64 KiB of them at least. Where they
+  are in the content does not matter.
 
 ## Operating it
 
 - One daemon for each `dir`: a second one refuses to start. Several daemons can share a bucket, each with its own `s3.prefix`: **a daemon
   deletes the objects under its prefix that it does not know** when it starts.
 - The socket has no password: whoever can open it can read every context. Keep its folder to the engines. `/metrics` names no user.
-- Give the bucket a lifecycle rule that deletes objects at `max_age` and aborts incomplete uploads after a day: it covers a
+- Blocks are written in packs, one for each write. A pack is written again once an eighth of it is unused or at `max_age`, and deleted
+  when nothing in it is used: a level holds it twice meanwhile, so leave the largest content free beyond `max`.
+- Besides `ram.max`, the daemon takes about 1 % of the size of the three levels for its table (170 bytes for each block; `block = "64KiB"`
+  divides that by four, and shares a little less), and the size of the contents that RAM gathered while engines read them.
+- Changing `block` only applies to new contents; `compression` and `compress_from` to what is written from then on.
+- Give the bucket a lifecycle rule that deletes objects a day after `max_age` and aborts incomplete uploads after a day: it covers a
   daemon that never comes back.
-- Losing `KV_CACHE_LRU_KEY`, or changing it, loses the contents on disk and on S3: they are read again by the engines.
+- `forget` deletes the entries of a user at once, and what was theirs alone in the packs within seconds (by `max_age` at the latest if the
+  daemon stops before it is done).
+- Losing `KV_CACHE_LRU_KEY`, or changing it, loses the contents on disk and on S3: they are read again by the engines. Change it before
+  it has encrypted 2^32 blocks, about 64 TiB.
+- An older version does not read the metadata of a newer one: to go back, empty `dir` first.
 - Contexts kept for one person can speed up another one's prompt when both start with the same text. Someone who measures the wait for
   the first word can therefore tell that a text was read recently. Put the group in `space` where that matters.
+- Guaranteed contexts count whole against `guarantee.share`, whatever they have in common.
 - A guarantee holds against room, idle time and restarts, not against `max_age`, a lost disk, a `forget`, or a daemon killed before it
   wrote (a guaranteed context is written at once; the others after `write_after`).
 

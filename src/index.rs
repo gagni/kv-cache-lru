@@ -1,10 +1,10 @@
 //! The entries in memory, found by the digest of their first tokens.
 
+use crate::blocks::BlockId;
 use crate::digest::Digest;
 use crate::policy::{LEVELS, Level};
 use crate::tiers::Id;
 use std::collections::{BTreeMap, HashMap};
-use std::fs::File;
 use std::ops::{Index as At, IndexMut, RangeInclusive};
 use std::sync::Arc;
 
@@ -46,6 +46,16 @@ impl IndexMut<Level> for Copies {
     }
 }
 
+/// Where an engine can start again from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Point {
+    pub position: u64,
+    /// Of the tokens before the position.
+    pub digest: Digest,
+    /// Where it is filed: the digest of the tokens before the last multiple of `digest::FILE`.
+    pub file: Digest,
+}
+
 /// A content and what is known of it. Times are in milliseconds since 1970.
 #[derive(Clone, Debug)]
 pub struct Entry {
@@ -58,10 +68,13 @@ pub struct Entry {
     pub tokens: u64,
     /// The point that tells which conversation it is: a later state with the same tokens up to there replaces it.
     pub turn: u64,
-    /// Positions an engine can start again from, in order, with the digest of the tokens before each.
-    pub points: Vec<(u64, Digest)>,
+    /// In the order of their positions.
+    pub points: Vec<Point>,
     pub bytes: u64,
-    pub checksum: u64,
+    /// The content, in order; held at every level where it is, or on its way to.
+    pub blocks: Arc<[BlockId]>,
+    /// The pack of RAM that is this content whole, in the file that the engines are given.
+    pub whole: Option<Id>,
     /// What reading the tokens again costs the engine.
     pub read_seconds: f64,
     pub created: u64,
@@ -71,28 +84,42 @@ pub struct Entry {
     /// The lowest level it can be sent to while it is guaranteed.
     pub home: Level,
     pub copies: Copies,
-    /// The copy in RAM.
-    pub content: Option<Arc<File>>,
-    /// The level it leaves as soon as it has a copy below.
-    pub leaving: Option<Level>,
+    /// The level it leaves as soon as it has a copy below, and the bytes this should free there.
+    pub leaving: Option<(Level, u64)>,
+    /// When a place below is looked for again.
+    pub next_try: u64,
     /// Its row is late: used since it was written.
     pub late: bool,
 }
 
-/// The entries that hold some tokens, by the digest of those tokens.
-type Holders = HashMap<Digest, Vec<Id>>;
+impl Entry {
+    /// Whether it can be sent away: it is neither leaving already nor on its way to RAM.
+    pub fn is_settled(&self) -> bool {
+        self.leaving.is_none() && self.copies[Level::Ram] != Presence::Arriving
+    }
+}
+
+/// The points of the entries that an engine can share.
+#[derive(Default)]
+struct Space {
+    /// How many points are at each position, file by file.
+    files: HashMap<Digest, BTreeMap<u64, u32>>,
+    /// The entries that can start again after some tokens, by the digest of those tokens.
+    holders: HashMap<Digest, Vec<Id>>,
+}
 
 #[derive(Default)]
 pub struct Index {
     entries: HashMap<Id, Entry>,
-    spaces: HashMap<String, BTreeMap<u64, Holders>>,
+    spaces: HashMap<String, Space>,
 }
 
 impl Index {
     pub fn insert(&mut self, id: Id, entry: Entry) {
         let space = self.spaces.entry(entry.space.clone()).or_default();
-        for (position, digest) in &entry.points {
-            space.entry(*position).or_default().entry(*digest).or_default().push(id);
+        for point in &entry.points {
+            *space.files.entry(point.file).or_default().entry(point.position).or_default() += 1;
+            space.holders.entry(point.digest).or_default().push(id);
         }
         self.entries.insert(id, entry);
     }
@@ -100,17 +127,8 @@ impl Index {
     pub fn remove(&mut self, id: Id) -> Option<Entry> {
         let entry = self.entries.remove(&id)?;
         if let Some(space) = self.spaces.get_mut(&entry.space) {
-            for (position, digest) in &entry.points {
-                let Some(holders) = space.get_mut(position) else { continue };
-                if let Some(ids) = holders.get_mut(digest) {
-                    ids.retain(|other| *other != id);
-                }
-                holders.retain(|_, ids| !ids.is_empty());
-                if holders.is_empty() {
-                    space.remove(position);
-                }
-            }
-            if space.is_empty() {
+            entry.points.iter().for_each(|point| space.remove(id, point));
+            if space.holders.is_empty() {
                 self.spaces.remove(&entry.space);
             }
         }
@@ -137,18 +155,36 @@ impl Index {
         self.entries.keys().copied().collect()
     }
 
-    /// The positions some entry of `space` can start again from, in order.
-    pub fn positions(&self, space: &str, within: RangeInclusive<u64>) -> Vec<u64> {
-        if within.is_empty() {
-            return Vec::new();
-        }
-        self.spaces.get(space).map_or(Vec::new(), |space| space.range(within).map(|(position, _)| *position).collect())
+    /// The positions some entry of `space` can start again from, in order, for a prompt that has these files.
+    pub fn positions(&self, space: &str, files: &[Digest], within: RangeInclusive<u64>) -> Vec<u64> {
+        let Some(space) = self.spaces.get(space).filter(|_| !within.is_empty()) else { return Vec::new() };
+        let filed = files.iter().filter_map(|file| space.files.get(file));
+        filed.flat_map(|positions| positions.range(within.clone()).map(|(position, _)| *position)).collect()
     }
 
-    /// The entries of `space` whose first `position` tokens have this digest, and that can start again from there.
-    pub fn holders(&self, space: &str, position: u64, digest: &Digest) -> &[Id] {
-        let holders = self.spaces.get(space).and_then(|space| space.get(&position)?.get(digest));
-        holders.map_or(&[], |ids| ids)
+    /// The entries of `space` that can start again after the tokens with this digest.
+    pub fn holders(&self, space: &str, digest: &Digest) -> &[Id] {
+        self.spaces.get(space).and_then(|space| space.holders.get(digest)).map_or(&[], |ids| ids)
+    }
+}
+
+impl Space {
+    fn remove(&mut self, id: Id, point: &Point) {
+        if let Some(positions) = self.files.get_mut(&point.file) {
+            match positions.get_mut(&point.position) {
+                Some(count) if *count > 1 => *count -= 1,
+                _ => drop(positions.remove(&point.position)),
+            }
+            if positions.is_empty() {
+                self.files.remove(&point.file);
+            }
+        }
+        if let Some(ids) = self.holders.get_mut(&point.digest) {
+            ids.retain(|other| *other != id);
+            if ids.is_empty() {
+                self.holders.remove(&point.digest);
+            }
+        }
     }
 }
 
@@ -156,9 +192,11 @@ impl Index {
 pub mod tests {
     use super::*;
 
+    /// An entry whose points are all in the file 0, each with a digest of sixteen times the same byte.
     pub fn entry(space: &str, points: &[(u64, u8)]) -> Entry {
-        let points: Vec<_> = points.iter().map(|(position, digest)| (*position, [*digest; 16])).collect();
-        let tokens = points.last().map_or(0, |(position, _)| *position);
+        let point = |(position, digest): &(u64, u8)| Point { position: *position, digest: [*digest; 16], file: [0; 16] };
+        let points: Vec<_> = points.iter().map(point).collect();
+        let tokens = points.last().map_or(0, |point| point.position);
         Entry {
             space: space.into(),
             owner: String::new(),
@@ -167,7 +205,8 @@ pub mod tests {
             turn: tokens,
             points,
             bytes: 1_000,
-            checksum: u64::MAX,
+            blocks: Arc::default(),
+            whole: None,
             read_seconds: 1.5,
             created: 1_800_000_000_000,
             used: 1_800_000_000_001,
@@ -175,11 +214,13 @@ pub mod tests {
             kept_until: 0,
             home: Level::Disk,
             copies: Copies::NONE,
-            content: None,
             leaving: None,
+            next_try: 0,
             late: false,
         }
     }
+
+    const FILES: &[Digest] = &[[0; 16]];
 
     #[test]
     fn entries_are_found_by_what_they_hold_in_their_own_space() {
@@ -187,12 +228,13 @@ pub mod tests {
         index.insert(1, entry("a", &[(10, 1), (20, 2)]));
         index.insert(2, entry("a", &[(10, 1), (30, 3)]));
         index.insert(3, entry("b", &[(10, 1)]));
-        assert_eq!(index.positions("a", 1..=29), [10, 20]);
-        assert_eq!(index.holders("a", 10, &[1; 16]), [1, 2]);
-        assert_eq!(index.holders("b", 10, &[1; 16]), [3]);
-        assert!(index.holders("a", 10, &[2; 16]).is_empty());
-        assert!(index.positions("c", 0..=100).is_empty());
-        assert!(index.positions("a", RangeInclusive::new(11, 10)).is_empty());
+        assert_eq!(index.positions("a", FILES, 1..=29), [10, 20]);
+        assert_eq!(index.holders("a", &[1; 16]), [1, 2]);
+        assert_eq!(index.holders("b", &[1; 16]), [3]);
+        assert!(index.holders("a", &[9; 16]).is_empty());
+        assert!(index.positions("c", FILES, 0..=100).is_empty());
+        assert!(index.positions("a", FILES, RangeInclusive::new(11, 10)).is_empty());
+        assert!(index.positions("a", &[[1; 16]], 0..=100).is_empty(), "the file of another prompt");
     }
 
     #[test]
@@ -201,8 +243,8 @@ pub mod tests {
         index.insert(1, entry("a", &[(10, 1), (20, 2)]));
         index.insert(2, entry("a", &[(10, 1)]));
         assert!(index.remove(1).is_some());
-        assert_eq!(index.positions("a", 0..=100), [10]);
-        assert_eq!(index.holders("a", 10, &[1; 16]), [2]);
+        assert_eq!(index.positions("a", FILES, 0..=100), [10]);
+        assert_eq!(index.holders("a", &[1; 16]), [2]);
         index.remove(2);
         assert!(index.spaces.is_empty() && index.remove(2).is_none());
     }

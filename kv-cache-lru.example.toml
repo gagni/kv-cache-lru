@@ -6,6 +6,9 @@ metrics = "0.0.0.0:8888"              # /metrics and /health; "" for none
 max_age = "30d"                       # everything is deleted at this age, used or not
 half_life = "10m"                     # a use counts half after this time in the score that says who leaves first
 write_after = "10s"                   # age at which what is in RAM is copied lower
+block = "16KiB"                       # average size of the blocks that contents are cut in, each kept once
+compression = "none"                  # "zstd" (the fastest) or "zstd:1" to "zstd:19"; [ram], [disk] and [s3] can have their own
+compress_from = "16MiB"               # smaller contents are not compressed; the same
 
 [ram]
 max = "8GiB"

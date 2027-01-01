@@ -1,11 +1,11 @@
-//! Contents as objects of one folder of an S3 bucket. The access comes from `AWS_ACCESS_KEY_ID` and
+//! Packs as objects of one folder of an S3 bucket. The access comes from `AWS_ACCESS_KEY_ID` and
 //! `AWS_SECRET_ACCESS_KEY`; the network runs on two threads of its own, and the calls wait for it.
 
-use super::{Id, PartSource, Tier, id, name};
+use super::{Id, Parts, Tier, id, name};
 use crate::{config, log};
 use object_store::aws::AmazonS3Builder;
 use object_store::path::Path;
-use object_store::{ClientOptions, ObjectStore, ObjectStoreExt, RetryConfig};
+use object_store::{ClientOptions, MultipartUpload, ObjectStore, ObjectStoreExt, RetryConfig};
 use serde_json::json;
 use std::io::{self, ErrorKind};
 use std::ops::Range;
@@ -15,7 +15,7 @@ use tokio::runtime::{Builder, Runtime};
 use tokio::task::JoinSet;
 
 /// Parts on their way at once, in each direction.
-const LANES: u64 = 16;
+const LANES: usize = 16;
 
 pub struct S3 {
     store: Arc<dyn ObjectStore>,
@@ -52,31 +52,18 @@ impl S3 {
         self.prefix.clone().join(name(id))
     }
 
-    async fn send(&self, path: &Path, parts: u64, part: &PartSource<'_>) -> io::Result<()> {
-        if parts == 1 {
-            self.store.put(path, part(0)?.into()).await?;
-            return Ok(());
-        }
-        let mut upload = self.store.put_multipart(path).await?;
+    /// Several parts at once. They are asked for outside the runtime: they can come from this very level.
+    fn send(&self, upload: &mut dyn MultipartUpload, parts: impl Iterator<Item = io::Result<Vec<u8>>>) -> io::Result<()> {
         let mut sending = JoinSet::new();
-        let sent = async {
-            for index in 0..parts {
-                if sending.len() as u64 >= LANES {
-                    joined(sending.join_next().await)?;
-                }
-                sending.spawn(upload.put_part(part(index)?.into()));
+        for part in parts {
+            if sending.len() >= LANES {
+                joined(self.runtime.block_on(sending.join_next()))?;
             }
-            while !sending.is_empty() {
-                joined(sending.join_next().await)?;
-            }
-            Ok(())
-        };
-        let sent: io::Result<()> = sent.await;
-        if sent.is_err() {
-            let _ = upload.abort().await;
-            return sent;
+            sending.spawn_on(upload.put_part(part?.into()), self.runtime.handle());
         }
-        upload.complete().await?;
+        while !sending.is_empty() {
+            joined(self.runtime.block_on(sending.join_next()))?;
+        }
         Ok(())
     }
 }
@@ -89,20 +76,35 @@ fn joined(done: Option<Result<object_store::Result<()>, tokio::task::JoinError>>
 }
 
 impl Tier for S3 {
-    fn write(&self, id: Id, parts: u64, part: &PartSource) -> io::Result<()> {
-        self.runtime.block_on(self.send(&self.path(id), parts, part))
+    fn write(&self, id: Id, parts: &mut Parts) -> io::Result<()> {
+        let path = self.path(id);
+        let first = parts()?.unwrap_or_default();
+        let Some(second) = parts()? else {
+            self.runtime.block_on(self.store.put(&path, first.into()))?;
+            return Ok(());
+        };
+        let mut upload = self.runtime.block_on(self.store.put_multipart(&path))?;
+        let all = [first, second].into_iter().map(Ok).chain(std::iter::from_fn(|| parts().transpose()));
+        if let Err(error) = self.send(&mut *upload, all) {
+            let _ = self.runtime.block_on(upload.abort());
+            return Err(error);
+        }
+        self.runtime.block_on(upload.complete())?;
+        Ok(())
     }
 
-    fn read(&self, id: Id, range: Range<u64>) -> io::Result<Vec<u8>> {
+    fn read<'a>(&self, id: Id, range: Range<u64>, buffer: &'a mut Vec<u8>) -> io::Result<&'a mut [u8]> {
         let expected = range.end - range.start;
         let bytes = self.runtime.block_on(self.store.get_range(&self.path(id), range))?;
         if bytes.len() as u64 != expected {
             return Err(io::Error::new(ErrorKind::UnexpectedEof, "a shorter object than expected"));
         }
-        Ok(bytes.into())
+        buffer.clear();
+        buffer.extend_from_slice(&bytes);
+        Ok(buffer)
     }
 
-    fn lanes(&self) -> u64 {
+    fn lanes(&self) -> usize {
         LANES
     }
 
@@ -128,16 +130,17 @@ impl Tier for S3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tiers::tests::{read, write};
     use object_store::memory::InMemory;
 
     #[test]
     fn an_object_is_read_listed_and_deleted_by_its_id() {
         let store = Arc::new(InMemory::new());
         let (ours, theirs) = (S3::over(store.clone(), "ours").unwrap(), S3::over(store, "theirs").unwrap());
-        ours.write(1, 3, &|part| Ok(vec![part as u8; 10])).unwrap();
-        ours.write(2, 1, &|_| Ok(b"small".to_vec())).unwrap();
-        assert_eq!(ours.read(1, 8..12).unwrap(), [0, 0, 1, 1]);
-        assert!(ours.read(1, 25..35).is_err());
+        write(&ours, 1, &[&[0; 10], &[1; 10], &[2; 10]], false).unwrap();
+        write(&ours, 2, &[b"small"], false).unwrap();
+        assert_eq!(read(&ours, 1, 8..12).unwrap(), [0, 0, 1, 1]);
+        assert!(read(&ours, 1, 25..35).is_err());
         let mut ids = ours.list().unwrap();
         ids.sort();
         assert_eq!(ids, [1, 2]);
@@ -146,14 +149,13 @@ mod tests {
         while ours.list().unwrap() != [2] {
             std::thread::sleep(Duration::from_millis(1));
         }
-        assert_eq!(ours.read(1, 0..1).unwrap_err().kind(), ErrorKind::NotFound);
+        assert_eq!(read(&ours, 1, 0..1).unwrap_err().kind(), ErrorKind::NotFound);
     }
 
     #[test]
     fn a_write_that_fails_leaves_nothing() {
         let ours = S3::over(Arc::new(InMemory::new()), "ours").unwrap();
-        let failing = |part| if part == 0 { Ok(vec![0; 10]) } else { Err(io::Error::other("lost")) };
-        assert!(ours.write(1, 2, &failing).is_err());
+        assert!(write(&ours, 1, &[&[0; 10], &[1; 10]], true).is_err());
         assert!(ours.list().unwrap().is_empty());
     }
 }

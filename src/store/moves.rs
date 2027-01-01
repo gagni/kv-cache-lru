@@ -1,16 +1,25 @@
 //! Contents on their way from one level to another. Each level outside RAM has its own threads, so that a slow upload
-//! holds back neither the disk nor a load. The lock is never held during a transfer.
+//! holds back neither the disk nor a load. The lock is never held during a transfer. A content holds its blocks at the
+//! level where it goes as soon as it is queued: those that are there already stay, and only the others move.
 
 use super::room::noted;
 use super::{State, Store};
+use crate::blocks::draft::Draft;
+use crate::blocks::packs::NewPack;
+use crate::blocks::press::Compression;
+use crate::blocks::{Batch, BlockId};
 use crate::index::Presence;
+use crate::lanes;
 use crate::log;
 use crate::policy::Level;
-use crate::tiers::{Id, Tier, ram, transfer};
+use crate::tiers::ram::Memory;
+use crate::tiers::transfer::{self, Scratch};
+use crate::tiers::{Id, Tier, ram};
 use serde_json::json;
-use std::io::{self, ErrorKind};
+use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// How long a level is left alone after a failure, in milliseconds.
@@ -19,8 +28,10 @@ pub(super) const REST: u64 = 60_000;
 const PATIENCE: Duration = Duration::from_secs(60);
 
 pub(super) enum Move {
-    Write(Id),
-    Load(Id),
+    /// An entry and its blocks, held where it goes.
+    Write(Id, Arc<[BlockId]>),
+    Load(Id, Arc<[BlockId]>),
+    Rewrite(Id),
     Stop,
 }
 
@@ -37,8 +48,9 @@ impl Store {
         loop {
             let next = queue.lock().unwrap_or_else(PoisonError::into_inner).recv();
             match next {
-                Ok(Move::Write(id)) => self.write(id, level),
-                Ok(Move::Load(id)) => self.load(id, level),
+                Ok(Move::Write(id, blocks)) => self.write(id, &blocks, level),
+                Ok(Move::Load(id, blocks)) => self.load(id, &blocks, level),
+                Ok(Move::Rewrite(pack)) => self.rewrite(pack, level),
                 Ok(Move::Stop) | Err(_) => return,
             }
         }
@@ -48,121 +60,170 @@ impl Store {
         let Some(lower) = &self.lower[to as usize] else { return };
         if let Some(entry) = state.index.get_mut(id) {
             entry.copies[to] = Presence::Arriving;
+            state.table.hold(to, &entry.blocks);
             state.moves += 1;
-            let _ = lower.writes.send(Move::Write(id));
+            let _ = lower.writes.send(Move::Write(id, entry.blocks.clone()));
         }
     }
 
     pub(super) fn queue_load(&self, state: &mut State, from: Level, id: Id) {
-        if let Some(lower) = &self.lower[from as usize] {
+        let Some(lower) = &self.lower[from as usize] else { return };
+        if let Some(entry) = state.index.get_mut(id) {
+            entry.copies[Level::Ram] = Presence::Arriving;
+            state.table.hold(Level::Ram, &entry.blocks);
             state.moves += 1;
-            let _ = lower.loads.send(Move::Load(id));
+            let _ = lower.loads.send(Move::Load(id, entry.blocks.clone()));
         }
     }
 
-    fn write(&self, id: Id, to: Level) {
-        let Some(tier) = self.tier(to) else { return };
+    pub(super) fn queue_rewrite(&self, state: &mut State, pack: Id, level: Level) {
+        let Some(rewrites) = &self.rewrites[level as usize] else { return };
+        state.table.set_moving(pack, true);
+        state.moves += 1;
+        let _ = rewrites.send(Move::Rewrite(pack));
+    }
+
+    /// What the missing blocks of a content can take at a level, at most.
+    pub(super) fn need(&self, state: &State, level: Level, blocks: &[BlockId]) -> u64 {
+        state.table.lacking_bytes(level, blocks, if level == Level::Ram { 0 } else { self.seal.extra() })
+    }
+
+    fn write(&self, id: Id, blocks: &[BlockId], to: Level) {
         let state = self.lock();
-        let Some(entry) = state.index.get(id) else { return self.end_move(state) };
-        let bytes = entry.bytes;
-        let score = if entry.kept_until > (self.clock)() { f64::INFINITY } else { entry.score };
-        let (mut state, roomy) = self.make_room(state, to, bytes, score, PATIENCE);
-        let Some(entry) = state.index.get_mut(id) else { return self.end_move(state) };
-        let (content, from) = (entry.content.clone(), entry.copies.lower());
-        if !roomy || (content.is_none() && from.is_none()) {
-            entry.copies[to] = Presence::Absent;
-            entry.leaving = None;
-            return self.end_move(state);
-        }
-        state.used[to as usize] += bytes;
-        drop(state);
-
-        let started = Instant::now();
-        let written = match (content, from.and_then(|from| self.tier(from))) {
-            (Some(content), _) => transfer::store(tier, &self.seal, id, &content, bytes),
-            (None, Some(from)) => transfer::copy(from, tier, &self.seal, id, bytes),
-            (None, None) => Err(io::Error::other("no copy to read")),
-        };
-        let seconds = started.elapsed().as_secs_f64();
-
-        let mut state = self.lock();
-        let State { index, meta, .. } = &mut *state;
-        match (written, index.get_mut(id)) {
-            (Ok(()), Some(entry)) => {
+        let (need, score) = state.index.get(id).map_or((0, 0.0), |entry| {
+            let promised = entry.kept_until > (self.clock)();
+            (self.need(&state, to, blocks), if promised { f64::INFINITY } else { entry.score })
+        });
+        let (mut state, roomy) = self.make_room(state, to, need, score, PATIENCE);
+        let (mut written, mut left) = (Ok(()), Vec::new());
+        if let Some(entry) = state.index.get(id).filter(|_| roomy && need > 0) {
+            let how = self.policies[to as usize].compression(entry.bytes);
+            let batches = state.table.batches(entry.copies.lower(), &state.table.lacking(to, blocks));
+            left = state.table.pin(batches.iter().filter_map(Batch::pack));
+            state.promised[to as usize] += need;
+            drop(state);
+            let started = Instant::now();
+            let pack = self.write_pack(to, Some(how), &batches);
+            let seconds = started.elapsed().as_secs_f64();
+            state = self.lock();
+            state.promised[to as usize] -= need;
+            state.table.unpin(&left);
+            written = pack.map(|pack| {
                 self.metrics.moves.with_label_values(&[to.name(), "write"]).observe(seconds);
+                self.add_pack(&mut state, to, pack);
+            });
+        }
+        let there = written.is_ok() && state.table.has_all(to, blocks);
+        let State { index, table, meta, .. } = &mut *state;
+        match index.get_mut(id) {
+            Some(entry) if there => {
                 entry.copies[to] = Presence::Present;
-                let left = entry.leaving.filter(|level| *level < to);
-                noted(meta.save(id, entry));
-                if let Some(level) = left {
+                noted(meta.save(id, entry, &table.digests(blocks)));
+                if let Some((level, _)) = entry.leaving.filter(|(level, _)| *level < to) {
                     self.drop_copy(&mut state, id, level, "moved");
                 }
             }
-            (Ok(()), None) => {
-                state.used[to as usize] -= bytes;
-                tier.delete(id);
-            }
-            (Err(error), entry) => {
+            entry => {
                 if let Some(entry) = entry {
                     entry.copies[to] = Presence::Absent;
                     entry.leaving = None;
                 }
-                state.used[to as usize] -= bytes;
-                self.rest(&mut state, to, "write", &error);
+                left.extend(table.release(to, blocks));
             }
         }
+        if let Err(error) = &written {
+            self.blame(&mut state, to, "write", error);
+        }
+        self.sweep(&mut state, &left);
         self.end_move(state);
     }
 
-    fn load(&self, id: Id, from: Level) {
-        let Some(tier) = self.tier(from) else { return };
+    fn load(&self, id: Id, blocks: &[BlockId], from: Level) {
         let state = self.lock();
-        let Some(entry) = state.index.get(id) else { return self.end_move(state) };
-        let (bytes, checksum) = (entry.bytes, entry.checksum);
-        let (mut state, roomy) = self.make_room(state, Level::Ram, bytes, f64::INFINITY, PATIENCE);
-        let Some(entry) = state.index.get_mut(id) else { return self.end_move(state) };
-        if !roomy {
-            entry.copies[Level::Ram] = Presence::Absent;
-            return self.end_move(state);
-        }
-        state.used[0] += bytes;
-        drop(state);
-
-        let started = Instant::now();
-        let loaded = ram::allocate(bytes).and_then(|content| {
-            transfer::load(tier, &self.seal, id, &content, bytes)?;
-            if ram::checksum(&content, bytes)? != checksum {
-                return Err(io::Error::new(ErrorKind::InvalidData, "a content that changed"));
-            }
-            Ok(content)
-        });
-        let seconds = started.elapsed().as_secs_f64();
-
-        let mut state = self.lock();
-        match (loaded, state.index.get_mut(id)) {
-            (Ok(content), Some(entry)) => {
-                entry.copies[Level::Ram] = Presence::Present;
-                entry.content = Some(content.into());
+        let need = state.index.get(id).map_or(0, |_| self.need(&state, Level::Ram, blocks));
+        let (mut state, roomy) = self.make_room(state, Level::Ram, need, f64::INFINITY, PATIENCE);
+        let (mut loaded, mut left, mut whole) = (Ok(()), Vec::new(), None);
+        if let Some(bytes) = state.index.get(id).filter(|_| roomy && need > 0).map(|entry| entry.bytes) {
+            let batches = state.table.batches(Some(from), blocks);
+            left = state.table.pin(batches.iter().filter_map(Batch::pack));
+            // in a file of its own, unless RAM only has room for what it lacks
+            let can = self.can_be_whole(&state, bytes);
+            let draft = if can { Draft::new(state.table.names(blocks)).ok() } else { None };
+            let promised = AtomicU64::new(if draft.is_some() { bytes } else { need });
+            state.promised[0] += promised.load(Ordering::Relaxed);
+            drop(state);
+            let started = Instant::now();
+            loaded = self.bring(from, &batches, self.policies[0].compression(bytes), draft.as_ref(), &promised);
+            let memory = draft.and_then(Draft::seal);
+            let seconds = started.elapsed().as_secs_f64();
+            state = self.lock();
+            state.promised[0] -= promised.into_inner();
+            state.table.unpin(&left);
+            whole = memory.and_then(|memory| self.take_content(&mut state, blocks, Arc::new(memory)));
+            if loaded.is_ok() {
                 self.metrics.moves.with_label_values(&[from.name(), "load"]).observe(seconds);
-                state.speeds[from as usize].learn(bytes, seconds);
+                state.speeds[from as usize].learn(need, seconds);
             }
-            (Ok(_), None) => state.used[0] -= bytes,
-            (Err(error), entry) => {
+        }
+        let there = loaded.is_ok() && state.table.has_all(Level::Ram, blocks);
+        let State { index, table, .. } = &mut *state;
+        match index.get_mut(id) {
+            Some(entry) if there => {
+                entry.copies[Level::Ram] = Presence::Present;
+                entry.whole = whole;
+            }
+            entry => {
                 if let Some(entry) = entry {
                     entry.copies[Level::Ram] = Presence::Absent;
                 }
-                state.used[0] -= bytes;
-                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::InvalidData | ErrorKind::UnexpectedEof) {
-                    self.metrics.failures.with_label_values(&[from.name(), "load"]).inc();
-                    log::warn("a lost or damaged content was given up", json!({
-                        "tier": from.name(), "error": error.to_string(),
-                    }));
-                    self.drop_copy(&mut state, id, from, "damaged");
-                } else {
-                    self.rest(&mut state, from, "load", &error);
-                }
+                whole.into_iter().for_each(|pack| table.let_go(pack));
+                left.extend(table.release(Level::Ram, blocks));
             }
         }
+        if let Err(error) = &loaded {
+            self.blame(&mut state, from, "load", error);
+        }
+        self.sweep(&mut state, &left);
         self.end_move(state);
+    }
+
+    /// Reads several runs at once: in the draft of a content, with what RAM has of it; or as packs of RAM, each of which
+    /// takes its part of what was promised.
+    fn bring(
+        &self,
+        from: Level,
+        batches: &[Batch],
+        how: Compression,
+        draft: Option<&Draft>,
+        promised: &AtomicU64,
+    ) -> io::Result<()> {
+        let Some(tier) = self.tier(from) else { return Ok(()) };
+        let before = self.policies[from as usize].compression;
+        lanes::map(tier.lanes(), batches.len(), |own, number| {
+            let Scratch { bytes, shrink, expand } = own;
+            let run = match &batches[number] {
+                Batch::Stored(run) => run,
+                Batch::Held(held) => return draft.map_or(Ok(()), |draft| draft.take(held, expand)),
+            };
+            if let Some(draft) = draft {
+                return transfer::read(tier, &self.seal, run, (bytes, expand), |name, _, block| draft.write(name.block, block));
+            }
+            let length = run.blocks.iter().map(|(name, _)| u64::from(name.length)).sum();
+            let (mut blocks, mut memory) = (Vec::new(), Vec::with_capacity(length as usize));
+            transfer::read(tier, &self.seal, run, (bytes, expand), |name, kept, block| {
+                let kept = shrink.again(kept, block, before, how);
+                memory.extend_from_slice(kept);
+                blocks.push((name.block, kept.len() as u32));
+                Ok(())
+            })?;
+            let pack = NewPack { id: ram::random_id(), blocks, memory: Some(Arc::new(Memory::blocks(memory))) };
+            let mut state = self.lock();
+            self.add_pack(&mut state, Level::Ram, pack);
+            state.promised[0] -= length;
+            promised.fetch_sub(length, Ordering::Relaxed);
+            Ok(())
+        })?;
+        Ok(())
     }
 
     /// Leaves a level alone for a while: what needs it is refused or read again instead of waiting.
@@ -174,7 +235,7 @@ impl Store {
         }));
     }
 
-    fn end_move(&self, mut state: std::sync::MutexGuard<State>) {
+    pub(super) fn end_move(&self, mut state: MutexGuard<State>) {
         state.moves -= 1;
         drop(state);
         self.changed.notify_all();

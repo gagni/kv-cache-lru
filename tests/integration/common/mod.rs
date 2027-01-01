@@ -7,33 +7,40 @@ use kv_cache_lru::store::{Ask, Content, Found, LevelStats, Put, Refusal, Store, 
 use kv_cache_lru::tiers::disk::Disk;
 use kv_cache_lru::tiers::s3::S3;
 use kv_cache_lru::tiers::seal::Seal;
-use kv_cache_lru::tiers::{Id, PartSource, Tier, ram};
+use kv_cache_lru::tiers::{Id, Parts, Tier};
 use object_store::memory::InMemory;
-use std::os::unix::fs::FileExt;
-use std::sync::Arc;
 use std::io;
 use std::ops::Range;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use tempfile::TempDir;
 
-/// Size of every content here.
+/// Size of a content, unless a test makes its own. Encrypted, its blocks take a little more.
 pub const MIB: u64 = 1 << 20;
-const SPACE: &str = "model/build";
+pub const SPACE: &str = "model/build";
 const KEY: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
 const WAIT: Duration = Duration::from_secs(20);
 
 pub struct Bench {
     pub store: Arc<Store>,
     pub dir: TempDir,
-    /// The writes to the disk fail while it is set.
-    pub disk_fails: Arc<AtomicBool>,
+    pub disk: Arc<Faults>,
     settings: String,
     bucket: Arc<InMemory>,
     clock: Arc<AtomicU64>,
 }
 
-pub fn tokens(range: std::ops::Range<u32>) -> Vec<u32> {
+/// What goes wrong on the disk, while it is set.
+#[derive(Default)]
+pub struct Faults {
+    pub writes_fail: AtomicBool,
+    pub reads_wait: AtomicBool,
+}
+
+pub fn tokens(range: Range<u32>) -> Vec<u32> {
     range.collect()
 }
 
@@ -47,29 +54,47 @@ pub fn bytes(tokens: &[u32]) -> Vec<u8> {
     tokens.iter().flat_map(|token| token.to_le_bytes()).collect()
 }
 
-/// What stands for the state of an engine after these tokens.
-fn content(tokens: &[u32]) -> Vec<u8> {
-    let mut content = bytes(tokens);
-    content.resize(MIB as usize, tokens[0] as u8);
-    content
+/// Bytes without any order, the same for the same seed.
+pub fn noise(seed: u64, length: usize) -> Vec<u8> {
+    let mut state = seed;
+    let words = (0..length.div_ceil(8)).flat_map(|_| {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mixed = (state ^ state >> 30).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let mixed = (mixed ^ mixed >> 27).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (mixed ^ mixed >> 31).to_le_bytes()
+    });
+    words.take(length).collect()
+}
+
+/// What stands for the state of an engine after these tokens: nothing in common with any other.
+pub fn content(tokens: &[u32]) -> Vec<u8> {
+    let seed = tokens.iter().fold(tokens.len() as u64, |seed, token| seed.wrapping_mul(1_000_003).wrapping_add(u64::from(*token)));
+    noise(seed, MIB as usize)
+}
+
+/// Changes one byte of a file.
+pub fn damage(path: &Path, at: u64) {
+    let file = std::fs::OpenOptions::new().read(true).write(true).open(path).unwrap();
+    let mut byte = [0];
+    file.read_exact_at(&mut byte, at).unwrap();
+    file.write_all_at(&[!byte[0]], at).unwrap();
 }
 
 impl Bench {
     pub fn new(settings: &str) -> Bench {
         let clock = Arc::new(AtomicU64::new(1_800_000_000_000));
-        let (dir, bucket) = (tempfile::tempdir().unwrap(), Arc::new(InMemory::new()));
-        let disk_fails = Arc::default();
-        let store = open(settings, &dir, &bucket, &clock, &disk_fails);
-        Bench { store, dir, disk_fails, settings: settings.into(), bucket, clock }
+        let (dir, bucket, disk) = (tempfile::tempdir().unwrap(), Arc::new(InMemory::new()), Arc::default());
+        let store = open(settings, &dir, &bucket, &clock, &disk);
+        Bench { store, dir, disk, settings: settings.into(), bucket, clock }
     }
 
     /// Stops the store, does `meanwhile`, and opens another one over the same folder and bucket.
     pub fn restart(self, meanwhile: impl FnOnce()) -> Bench {
         self.store.close(WAIT);
-        let Bench { store, dir, disk_fails, settings, bucket, clock } = self;
+        let Bench { store, dir, disk, settings, bucket, clock } = self;
         drop(store);
         meanwhile();
-        Bench { store: open(&settings, &dir, &bucket, &clock, &disk_fails), dir, disk_fails, settings, bucket, clock }
+        Bench { store: open(&settings, &dir, &bucket, &clock, &disk), dir, disk, settings, bucket, clock }
     }
 
     pub fn advance(&self, milliseconds: u64) {
@@ -87,19 +112,27 @@ impl Bench {
     }
 
     /// Keeps a context that is long to read again, unless `put` says otherwise; returns its id and its guarantee.
-    pub fn try_keep(&self, tokens: &[u32], mut put: Put) -> Result<(Id, u64), Refusal> {
+    pub fn try_keep(&self, tokens: &[u32], put: Put) -> Result<(Id, u64), Refusal> {
+        self.try_keep_content(tokens, &content(tokens), put)
+    }
+
+    pub fn try_keep_content(&self, tokens: &[u32], content: &[u8], mut put: Put) -> Result<(Id, u64), Refusal> {
         put.space = SPACE.into();
         if put.read_seconds == 0.0 {
             put.read_seconds = 10.0;
         }
-        let (id, file) = self.store.reserve(tokens.len() as u64, MIB)?;
-        file.write_all_at(&content(tokens), 0).unwrap();
+        let (id, file) = self.store.reserve(tokens.len() as u64, content.len() as u64)?;
+        file.write_all_at(content, 0).unwrap();
         let kept_until = self.store.commit(id, put, &bytes(tokens))?;
         Ok((id, kept_until))
     }
 
     pub fn keep(&self, tokens: &[u32], put: Put) -> Id {
         self.try_keep(tokens, put).unwrap().0
+    }
+
+    pub fn keep_content(&self, tokens: &[u32], content: &[u8], put: Put) -> Id {
+        self.try_keep_content(tokens, content, put).unwrap().0
     }
 
     pub fn find(&self, prompt: &[u32], floor: u64) -> Option<Found> {
@@ -112,25 +145,33 @@ impl Bench {
         self.store.find(&ask, &bytes(prompt))
     }
 
+    /// Finds the state of a whole prompt and compares what an engine reads with what was kept; returns its level.
+    pub fn assert_found(&self, prompt: &[u32], content: &[u8]) -> Level {
+        let found = self.find(prompt, 0).expect("nothing was found");
+        assert_eq!(found.at, prompt.len() as u64);
+        assert!(self.read(found.id).expect("it is gone") == content, "another content");
+        found.level
+    }
+
     pub fn assert_content(&self, id: Id, tokens: &[u32]) {
-        assert!(self.same_content(id, tokens), "{id:x} is gone");
+        assert!(self.read(id).expect("it is gone") == content(tokens), "another content");
     }
 
     /// Under pressure, an entry can leave between the moment it is found and the moment it is read.
-    pub fn assert_content_or_gone(&self, id: Id, tokens: &[u32]) {
-        self.same_content(id, tokens);
+    pub fn assert_content_or_gone(&self, id: Id, content: &[u8]) {
+        assert!(self.read(id).is_none_or(|read| read == content), "another content");
     }
 
-    fn same_content(&self, id: Id, tokens: &[u32]) -> bool {
-        match self.store.content(id, WAIT).unwrap() {
+    /// What an engine gets; `None` when the entry is gone.
+    pub fn read(&self, id: Id) -> Option<Vec<u8>> {
+        match self.store.content(id, WAIT) {
             Content::Ready(file, length) => {
-                let expected = ram::allocate(MIB).unwrap();
-                expected.write_all_at(&content(tokens), 0).unwrap();
-                assert_eq!(length, MIB);
-                assert_eq!(ram::checksum(&file, length).unwrap(), ram::checksum(&expected, MIB).unwrap());
-                true
+                assert_eq!(file.metadata().unwrap().len(), length);
+                let mut content = vec![0; length as usize];
+                file.read_exact_at(&mut content, 0).unwrap();
+                Some(content)
             }
-            Content::Gone => false,
+            Content::Gone => None,
             Content::Coming => panic!("{id:x} does not come"),
         }
     }
@@ -138,20 +179,31 @@ impl Bench {
     pub fn level(&self, level: Level) -> LevelStats {
         self.store.stats().levels[level as usize].clone()
     }
+
+    /// The files of the disk, with their sizes.
+    pub fn packs(&self) -> Vec<(PathBuf, u64)> {
+        let files = std::fs::read_dir(self.dir.path().join("contents")).unwrap().map(Result::unwrap);
+        let mut files: Vec<_> = files.map(|file| (file.path(), file.metadata().unwrap().len())).collect();
+        files.sort();
+        files
+    }
 }
 
-struct Breakable(Disk, Arc<AtomicBool>);
+struct Breakable(Disk, Arc<Faults>);
 
 impl Tier for Breakable {
-    fn write(&self, id: Id, parts: u64, part: &PartSource) -> io::Result<()> {
-        if self.1.load(Ordering::Relaxed) { Err(io::Error::other("out of order")) } else { self.0.write(id, parts, part) }
+    fn write(&self, id: Id, parts: &mut Parts) -> io::Result<()> {
+        if self.1.writes_fail.load(Ordering::Relaxed) { Err(io::Error::other("out of order")) } else { self.0.write(id, parts) }
     }
 
-    fn read(&self, id: Id, range: Range<u64>) -> io::Result<Vec<u8>> {
-        self.0.read(id, range)
+    fn read<'a>(&self, id: Id, range: Range<u64>, buffer: &'a mut Vec<u8>) -> io::Result<&'a mut [u8]> {
+        while self.1.reads_wait.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.0.read(id, range, buffer)
     }
 
-    fn lanes(&self) -> u64 {
+    fn lanes(&self) -> usize {
         self.0.lanes()
     }
 
@@ -173,14 +225,14 @@ fn open(
     dir: &TempDir,
     bucket: &Arc<InMemory>,
     clock: &Arc<AtomicU64>,
-    disk_fails: &Arc<AtomicBool>,
+    faults: &Arc<Faults>,
 ) -> Arc<Store> {
     let mut config = Config::parse(settings).unwrap();
     config.dir = dir.path().into();
     let mut tiers = Tiers::default();
     if let Some(disk) = &config.disk {
         let tier = Disk::open(dir.path().join("contents"), disk.min_free.0).unwrap();
-        tiers.disk = Some((Box::new(Breakable(tier, disk_fails.clone())), Speed { latency: 0.001, bytes_per_second: 1e9 }));
+        tiers.disk = Some((Box::new(Breakable(tier, faults.clone())), Speed { latency: 0.001, bytes_per_second: 1e9 }));
     }
     if let Some(s3) = &config.s3 {
         let tier = S3::over(bucket.clone(), &s3.prefix).unwrap();

@@ -2,8 +2,11 @@
 
 use super::moves::{Lower, Move};
 use super::{Clock, State, Store};
+use crate::blocks::BlockId;
+use crate::blocks::packs::NewPack;
+use crate::blocks::table::Table;
 use crate::config::Config;
-use crate::index::{Entry, Index, Presence};
+use crate::index::{Index, Presence};
 use crate::log;
 use crate::meta::Meta;
 use crate::metrics::Metrics;
@@ -64,26 +67,29 @@ impl Store {
         lock.try_lock().map_err(|_| io::Error::new(io::ErrorKind::AddrInUse, "another daemon uses this folder"))?;
         let meta = Meta::open(&config.dir.join("index.sqlite"))?;
         let mut speeds = [Speed { latency: 0.0, bytes_per_second: f64::INFINITY }; LEVELS];
-        let mut lower = [const { None }; LEVELS];
-        let mut queues = Vec::new();
+        let (rewrite, to_rewrite) = channel();
+        let (mut lower, mut rewrites) = ([const { None }; LEVELS], [Some(rewrite), None, None]);
+        let mut queues = vec![(Level::Ram, 1, to_rewrite)];
         for (level, tier) in [(Level::Disk, tiers.disk), (Level::S3, tiers.s3)] {
             let Some((tier, speed)) = tier else { continue };
-            let ((writes, to_write), (loads, to_load)) = (channel(), channel());
+            let ((writes, to_write), (loads, to_load), (rewrite, to_rewrite)) = (channel(), channel(), channel());
             speeds[level as usize] = speed;
             lower[level as usize] = Some(Lower { tier, writes, loads });
-            queues.push((level, 1, to_write));
-            queues.push((level, LOADERS, to_load));
+            rewrites[level as usize] = Some(rewrite);
+            queues.extend([(level, 1, to_write), (level, LOADERS, to_load), (level, 1, to_rewrite)]);
         }
         let store = Arc::new(Store {
             policies: config.policies(),
             config,
             lower,
+            rewrites,
             seal,
             clock,
             state: Mutex::new(State {
                 index: Index::default(),
+                table: Table::default(),
                 meta,
-                used: [0; LEVELS],
+                promised: [0; LEVELS],
                 speeds,
                 closed_until: [0; LEVELS],
                 reserved: HashMap::new(),
@@ -107,40 +113,54 @@ impl Store {
         Ok(store)
     }
 
-    /// Finds again what the last run left: rows whose content is there, and only them.
+    /// Finds again what the last run left: the packs whose file is there, and the entries that have all their blocks.
     fn recover(&self) -> io::Result<()> {
         let mut state = self.lock();
-        let mut rows: HashMap<Id, Entry> = state.meta.load()?.into_iter().collect();
+        let packs = state.meta.packs()?;
         for level in Level::Ram.below().iter().copied() {
-            let listed = self.tier(level).map(|tier| (tier, tier.list()));
-            let present: HashSet<Id> = match listed {
-                None => HashSet::new(),
+            let ours = packs.iter().filter(|pack| pack.level == level);
+            let listed = match self.tier(level).map(|tier| (tier, tier.list())) {
+                None => Some(HashSet::new()),
                 Some((tier, Ok(ids))) => {
-                    let known = |id: &Id| rows.get(id).is_some_and(|entry| entry.copies.has(level));
-                    ids.iter().filter(|id| !known(id)).for_each(|id| tier.delete(*id));
-                    ids.into_iter().collect()
+                    let known: HashSet<Id> = ours.clone().map(|pack| pack.id).collect();
+                    ids.iter().filter(|id| !known.contains(id)).for_each(|id| tier.delete(*id));
+                    Some(HashSet::from_iter(ids))
                 }
+                // what it has is not known: it is believed until it answers
                 Some((_, Err(error))) => {
                     self.rest(&mut state, level, "list", &error);
-                    continue;
+                    None
                 }
             };
-            for (id, entry) in &mut rows {
-                if !present.contains(id) {
-                    entry.copies[level] = Presence::Absent;
+            for pack in ours {
+                if listed.as_ref().is_some_and(|listed| !listed.contains(&pack.id)) {
+                    state.meta.delete_pack(pack.id)?;
+                    continue;
+                }
+                let blocks = pack.blocks.iter().map(|(digest, length, bytes)| (state.table.enter(*digest, *length), *bytes));
+                let blocks = blocks.collect();
+                state.table.add_pack(level, pack.written, NewPack { id: pack.id, blocks, memory: None });
+            }
+        }
+        for (id, mut entry, digests) in state.meta.entries()? {
+            let blocks: Option<Arc<[BlockId]>> = digests.iter().map(|digest| state.table.find(digest)).collect();
+            entry.blocks = blocks.unwrap_or_default();
+            for level in Level::Ram.below() {
+                if entry.blocks.is_empty() || !state.table.has_all(*level, &entry.blocks) {
+                    entry.copies[*level] = Presence::Absent;
+                }
+                if entry.copies.has(*level) {
+                    state.table.hold(*level, &entry.blocks);
                 }
             }
-        }
-        for (id, entry) in rows {
-            if entry.copies.lower().is_none() {
+            if entry.copies.lower().is_some() {
+                state.index.insert(id, entry);
+            } else {
                 state.meta.delete(id)?;
-                continue;
             }
-            for level in Level::ALL.into_iter().filter(|level| entry.copies.has(*level)) {
-                state.used[level as usize] += entry.bytes;
-            }
-            state.index.insert(id, entry);
         }
+        let packs = state.table.release_unused();
+        self.sweep(&mut state, &packs);
         Ok(())
     }
 
@@ -160,6 +180,7 @@ impl Store {
             let _ = lower.writes.send(Move::Stop);
             (0..LOADERS).for_each(|_| drop(lower.loads.send(Move::Stop)));
         }
+        self.rewrites.iter().flatten().for_each(|queue| drop(queue.send(Move::Stop)));
         if !settled {
             log::warn("stopped before every content was written", json!({ "moves": self.lock().moves }));
             return;
@@ -187,7 +208,7 @@ impl Store {
 }
 
 fn measured(level: Level, tier: Box<dyn Tier>, seal: &Seal) -> io::Result<(Box<dyn Tier>, Speed)> {
-    let speed = transfer::measure(&*tier, seal)?;
+    let speed = transfer::measure(level, &*tier, seal)?;
     log::info("a level was measured", json!({
         "tier": level.name(),
         "latency_ms": (speed.latency * 1e3 * 10.0).round() / 10.0,

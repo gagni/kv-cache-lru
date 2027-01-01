@@ -24,6 +24,9 @@ impl Store {
         for level in Level::ALL.into_iter().rev() {
             self.shrink(&mut state, level);
         }
+        // the packs that grew too old, and those that could not be written again the last time
+        let packs = state.table.restless((now + 1).saturating_sub(self.config.max_age.0));
+        self.sweep(&mut state, &packs);
         self.save_late(&mut state);
     }
 
@@ -39,14 +42,14 @@ impl Store {
         for level in Level::ALL {
             let Some(entry) = state.index.get(id) else { return };
             let unused = now >= entry.used + self.policies[level as usize].idle;
-            if unused && entry.copies.has(level) && entry.leaving.is_none()
+            if unused && entry.copies.has(level) && entry.is_settled()
                 && let Some(way) = self.way_out(state, entry, level, now)
             {
                 self.leave(state, id, level, way, "idle");
             }
         }
         if state.index.get(id).is_some_and(|entry| {
-            entry.leaving.is_none() && now >= entry.created + self.config.write_after.0
+            entry.leaving.is_none() && now >= entry.next_try.max(entry.created + self.config.write_after.0)
         }) {
             self.copy_lower(state, id, now);
         }
@@ -57,7 +60,7 @@ impl Store {
         let State { index, meta, .. } = state;
         let late = |entry: &crate::index::Entry| entry.late && entry.copies.lower().is_some();
         if index.iter().any(|(_, entry)| late(entry)) {
-            noted(meta.save_all(index.iter().filter(|(_, entry)| late(entry))));
+            noted(meta.touch(index.iter().filter(|(_, entry)| late(entry))));
         }
         for (_, entry) in index.iter_mut() {
             entry.late = false;

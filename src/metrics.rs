@@ -26,6 +26,7 @@ pub struct Metrics {
     pub departures: IntCounterVec,
     pub refusals: IntCounterVec,
     bytes: IntGaugeVec,
+    content_bytes: IntGaugeVec,
     entries: IntGaugeVec,
     limits: IntGaugeVec,
     guaranteed: IntGaugeVec,
@@ -58,6 +59,7 @@ impl Metrics {
             departures: register!(counter("departures_total", "Copies that left a level", &["level", "why"])),
             refusals: register!(counter("refusals_total", "Contexts or guarantees that were refused", &["what"])),
             bytes: register!(gauge("bytes", "Bytes at each level")),
+            content_bytes: register!(gauge("content_bytes", "Bytes of the entries at each level, if none shared anything")),
             entries: register!(gauge("entries", "Entries at each level")),
             limits: register!(gauge("max_bytes", "Limit of each level")),
             guaranteed: register!(gauge("guaranteed_bytes", "Guaranteed bytes, by the lowest level they can be sent to")),
@@ -72,6 +74,7 @@ impl Metrics {
         for (level, state) in Level::ALL.iter().zip(&stats.levels) {
             let set = |gauge: &IntGaugeVec, value: u64| gauge.with_label_values(&[level.name()]).set(value as i64);
             set(&self.bytes, state.bytes);
+            set(&self.content_bytes, state.content_bytes);
             set(&self.entries, state.entries);
             set(&self.limits, state.max);
             set(&self.guaranteed, state.guaranteed);

@@ -1,8 +1,8 @@
 # kv-cache-lru
 
 One manager, in Rust, for what language model servers have already read: the KV states of conversations and of the starts they
-share (prefill, prefix and radix caches). It keeps them in RAM, on disk and on S3, decides which one stays where, and deletes
-what is too old, unused or too large. The engines ask it before they read a prompt.
+share (prefill, prefix and radix caches). It keeps them in RAM, on disk and on S3, each block of them once, decides which one stays
+where, and deletes what is too old, unused or too large. The engines ask it before they read a prompt.
 
 One daemon runs on each machine. An engine talks to it over a Unix socket and gets the contents as shared memory, without a copy
 through the socket. The contexts outlive the engine, and those on disk or on S3 outlive the daemon.
@@ -16,6 +16,14 @@ through the socket. The contexts outlive the engine, and those on disk or on S3 
 
 - **Three levels.** RAM holds what was used a moment ago or is used often, the disk the rest, S3 what the disk has no room for. A
   content is copied lower ten seconds after it came (at once when it is guaranteed), so leaving RAM costs nothing.
+- **Each block once.** A content is cut in blocks of about 16 KiB, whose edges follow the bytes, and a level keeps a block once
+  however many contents have it. People on the same document, and the turns of one conversation, only take the room of what differs,
+  and a new turn only writes what is new.
+- **Nothing is copied while RAM has room.** The file an engine wrote is the one that the next engine reads (from 1 MiB up). When room is
+  missing, RAM first gathers contents by their blocks, in the order in which they would leave, and only then sends some away.
+- **Compression, if you ask for it.** `compression = "zstd"` for every level, or in the section of one; `compress_from` leaves the
+  smaller contents as they are. A block that would not lose a sixteenth of its size stays as it is. RAM only compresses what it
+  gathers. See [what it costs](#the-daemon-alone).
 - **Who leaves first.** Each entry has one score that mixes how recent and how frequent its uses are: a use counts half after
   `half_life`. The lowest score leaves a full level first.
 - **Limits.** A size for each level, a free space always left on the disk, a time without use for each level, and an age at which
@@ -28,9 +36,9 @@ through the socket. The contexts outlive the engine, and those on disk or on S3 
   guaranteed contexts hold `share` of the level they would end in.
 - **Conversations.** The next turn of a conversation replaces the previous one, and takes its guarantee over. A start common to
   many people belongs to nobody and is kept once.
-- **Safety.** Contents written outside RAM carry a checksum. With `KV_CACHE_LRU_KEY` they are encrypted (AES-256-GCM), on disk and on
-  S3; S3 is refused without a key unless the settings say so. A damaged content is given up and read again by the engine, never
-  served. Users are stored as digests, prompts only as digests of their tokens.
+- **Safety.** Each block is checked against its digest (BLAKE3) when it comes back to RAM. With `KV_CACHE_LRU_KEY` it is encrypted
+  (AES-256-GCM), on disk and on S3; S3 is refused without a key unless the settings say so. A damaged content is given up and read
+  again by the engine, never served. Users are stored as digests, prompts only as digests of their tokens.
 
 ## Run it
 
@@ -66,7 +74,8 @@ npm run deploy -- <host> start my-settings.toml    # also: status, stop
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | the bucket |
 
 `/metrics` (Prometheus) and `/health` are on port 8888: hits, misses and tokens by level, seconds of reading saved, bytes and
-entries against their limits, time of the moves, departures and their reason, refusals.
+entries against their limits, what the contents would take without shared blocks (`content_bytes`), time of the moves, departures and
+their reason, refusals.
 
 ## Inputs and outputs
 
@@ -96,8 +105,11 @@ if (client.find(prompt, already_have, prompt.size() - 1, tokens_per_second, -1, 
 
 ## Measured
 
-On one A100 80 GB (2027-01-01), DeepSeek V4.1 Flash in Strata, 8 places of 131,072 tokens, no mark from the client. Median wait
-for the first word; "before" is the same engine without these changes. Finding the common starts is a change of the engine, useful
+### With an engine
+
+On one A100 80 GB (2027-01-01), DeepSeek V4.1 Flash in Strata, 8 places of 131,072 tokens, no mark from the client. The daemon was
+the version that kept each content as one file, not yet by blocks. Median wait for the first word; "before" is the same engine
+without these changes. Finding the common starts is a change of the engine, useful
 without the daemon too; the daemon adds the conversations that lost their place, and everything after a restart.
 
 | Case | Before | The engine finds the common starts | The same, with kv-cache-lru |
@@ -117,24 +129,46 @@ before. No wrong answer, no failure.
 
 The 24 s after a restart are what the same conversation took to be read the first time: without the daemon, it is read again.
 
-The daemon alone, on a busy 96-core server: a context of 30,000 tokens (57 MB) is found in under 1 ms and mapped in 2 ms from RAM,
-42 ms from a file the system still had in memory; one of 250,000 tokens (321 MB) in 10 ms and 0.2 s. `clients/cpp/speed.cpp`
-prints these figures. The network disk of the A100's server gave 0.75 GB/s to real reads.
+### The daemon alone
 
-Not measured: S3 at a cloud provider. The S3 level was checked against a local S3 server (a round trip, a wrong key refused).
+On a busy 96-core server with NVMe disks (2027-01-01), with 11 real states of DeepSeek V4.1 Flash, 15 to 116 MB each, several of them
+on the same text. The first column is the version that kept each content as one file. Medians; the disk was read past its cache.
+
+| | One file each | By blocks | By blocks, `zstd` |
+| --- | ---: | ---: | ---: |
+| room on the disk for the 466 MB | 466 MB | 294 MB | 272 MB |
+| 49 MB (33,000 tokens) from the disk | 50 ms | 17 ms | 19 ms |
+| 116 MB from the disk | 92 ms | 37 ms | 43 ms |
+| 321 MB (250,000 tokens of noise) from the disk | 240 ms | 85 ms | |
+| 49 MB from RAM | 1.2 ms | 1.0 ms | 1.2 ms |
+| the same once RAM had to gather it | | 10 ms | 13 ms |
+| a prompt of 100,000 tokens looked up among 4,000 conversations | 5.3 ms | 0.4 ms | |
+| processor time to keep the 466 MB and write them | 0.4 s | 0.7 s | 1.1 s |
+| processor time to load them | 0.6 s | 0.5 s | 0.6 s |
+
+**When to compress.** zstd saves 9 % of these states, whose numbers are dense already, for 1.5 s of one core for each new GB. A load
+from the disk takes 7 to 16 % longer from 32 MB up, about a quarter longer under 16 MB, where there is little to save: hence
+`compress_from = "16MiB"`. A higher zstd level saves no more. It is worth it on S3 first, where room is paid for and the network is
+slower than zstd, then on a disk that is too small, and in RAM last. Other engines write other states: compare
+`kv_cache_lru_bytes` with and without it.
+
+`clients/cpp/speed.cpp` times a daemon from an engine's side.
+
+Not measured: S3 at a cloud provider. The S3 level was checked against a local S3 server.
 
 ## Develop
 
 ```bash
 npm run test:ci                        # clippy, unit and integration tests (the C++ client included)
 npm run remote -- <host> [test|build]  # the same on another machine over SSH
-KV_CACHE_LRU_S3_ENDPOINT=... npm run test:s3
+KV_CACHE_LRU_TEST_S3_ENDPOINT=... KV_CACHE_LRU_TEST_S3_BUCKET=... npm run test:s3
 ```
 
 | Folder | What |
 | --- | --- |
 | `src/policy.rs`, `src/speed.rs` | the score, the limits, what is worth loading |
 | `src/store/` | the entries, the room of each level, the moves, the cleaner |
+| `src/blocks/` | how contents are cut, compressed, put together, and the table of the blocks and of their packs |
 | `src/tiers/` | RAM (memfd), disk, S3, encryption |
 | `src/server.rs`, `src/wire.rs` | the socket and its messages |
 | `migrations/` | the SQLite metadata |

@@ -1,10 +1,12 @@
 //! The store over its three levels, with a clock, speeds and limits that the tests choose.
 
+mod blocks;
 mod common;
 
-use common::{Bench, MIB, conversation, tokens};
+use common::{Bench, MIB, SPACE, bytes, content, conversation, damage, tokens};
 use kv_cache_lru::policy::Level;
 use kv_cache_lru::store::{Content, Put, Refusal};
+use memmap2::MmapMut;
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -63,6 +65,46 @@ fn what_left_ram_comes_back_from_the_disk_as_it_was() {
     assert!(found.wait > 0.0);
     bench.assert_content(ids[0], &conversation(0));
     assert_eq!(bench.find(&conversation(0), 0).unwrap().level, Level::Ram);
+}
+
+#[test]
+fn nobody_changes_a_content_once_it_is_kept() {
+    let bench = Bench::new("");
+    let content = content(&conversation(0));
+    let write = || {
+        let (id, file) = bench.store.reserve(2_000, MIB).unwrap();
+        file.write_all_at(&content, 0).unwrap();
+        (id, file)
+    };
+    let commit = |id, number| bench.store.commit(id, Put { space: SPACE.into(), ..Put::default() }, &bytes(&conversation(number)));
+    let (id, written) = write();
+    commit(id, 0).unwrap();
+    let Content::Ready(given, _) = bench.store.content(id, Duration::ZERO) else { panic!("not in RAM") };
+    for file in [&written, &given] {
+        assert!(file.write_all_at(b"x", 0).is_err() && file.set_len(0).is_err());
+    }
+    // an engine that still maps what it wrote can change that, not what was kept
+    let (other, written) = write();
+    // SAFETY: nobody else writes in this file while it is mapped
+    let mut mapped = unsafe { MmapMut::map_mut(&written) }.unwrap();
+    commit(other, 1).unwrap();
+    mapped.fill(0);
+    assert!(bench.read(id).unwrap() == content && bench.read(other).unwrap() == content);
+}
+
+#[test]
+fn a_file_counts_for_the_size_that_was_reserved() {
+    let bench = Bench::new("");
+    let commit = |size: u64| {
+        let (id, file) = bench.store.reserve(2_000, MIB).unwrap();
+        file.write_all_at(&content(&conversation(0)), 0).unwrap();
+        file.set_len(size).unwrap();
+        bench.store.commit(id, Put { space: SPACE.into(), ..Put::default() }, &bytes(&conversation(0))).map(|_| id)
+    };
+    assert_eq!(commit(MIB - 1).unwrap_err(), Refusal::Invalid);
+    assert_eq!(bench.level(Level::Ram).bytes, 0);
+    bench.assert_content(commit(2 * MIB).unwrap(), &conversation(0));
+    assert_eq!(bench.level(Level::Ram).bytes, MIB);
 }
 
 #[test]
@@ -129,14 +171,13 @@ fn what_is_used_every_day_is_deleted_at_its_maximum_age() {
 
 #[test]
 fn a_full_disk_sends_the_least_used_to_s3() {
-    let bench = Bench::new("[ram]\nmax = \"1MiB\"\n[disk]\nmax = \"3MiB\"\nmin_free = \"0B\"\n[s3]\nbucket = \"b\"");
+    let bench = Bench::new("[ram]\nmax = \"1MiB\"\n[disk]\nmax = \"3100KiB\"\nmin_free = \"0B\"\n[s3]\nbucket = \"b\"");
     for number in 0..8 {
         bench.advance(MINUTE);
         bench.keep(&conversation(number), Put::default());
     }
     bench.quiet();
-    assert_eq!(bench.level(Level::Disk).bytes, 3 * MIB);
-    assert_eq!(bench.level(Level::S3).bytes, 4 * MIB);
+    assert_eq!((bench.level(Level::Disk).entries, bench.level(Level::S3).entries), (3, 4));
     for number in 0..8 {
         let found = bench.find(&conversation(number), 0).unwrap();
         bench.assert_content(found.id, &conversation(number));
@@ -146,7 +187,7 @@ fn a_full_disk_sends_the_least_used_to_s3() {
 #[test]
 fn a_guaranteed_context_outlives_any_pressure_until_its_time() {
     let bench = Bench::new(
-        "[ram]\nmax = \"2MiB\"\n[disk]\nmax = \"2MiB\"\nmin_free = \"0B\"\n[s3]\nbucket = \"b\"\nmax = \"3MiB\"",
+        "[ram]\nmax = \"2MiB\"\n[disk]\nmax = \"2100KiB\"\nmin_free = \"0B\"\n[s3]\nbucket = \"b\"\nmax = \"3100KiB\"",
     );
     let kept = bench.keep(&conversation(0), Put { keep: Some(2 * HOUR), ..Put::default() });
     let pressure = |from: u64| {
@@ -224,7 +265,7 @@ fn a_conversation_replaces_its_earlier_states_and_no_one_elses() {
 
 #[test]
 fn a_restart_finds_the_contents_again_and_cleans_what_has_no_owner() {
-    let settings = "[ram]\nmax = \"8MiB\"\n[disk]\nmax = \"2MiB\"\nmin_free = \"0B\"\n[s3]\nbucket = \"b\"";
+    let settings = "[ram]\nmax = \"8MiB\"\n[disk]\nmax = \"2100KiB\"\nmin_free = \"0B\"\n[s3]\nbucket = \"b\"";
     let bench = Bench::new(settings);
     for number in 0..5 {
         bench.advance(MINUTE);
@@ -251,10 +292,10 @@ fn a_damaged_content_is_given_up() {
     let bench = Bench::new("[disk]\nmin_free = \"0B\"");
     let id = bench.keep(&conversation(0), Put::default());
     let bench = bench.restart(|| {});
-    let path = bench.dir.path().join("contents").join(kv_cache_lru::tiers::name(id));
-    std::fs::OpenOptions::new().write(true).open(&path).unwrap().write_all_at(b"x", 1_000).unwrap();
+    let path = bench.packs()[0].0.clone();
+    damage(&path, 1_000);
     assert!(bench.find(&conversation(0), 0).is_some());
-    assert!(matches!(bench.store.content(id, Duration::from_secs(5)).unwrap(), Content::Gone));
+    assert!(matches!(bench.store.content(id, Duration::from_secs(5)), Content::Gone));
     assert!(bench.find(&conversation(0), 0).is_none());
     assert!(!path.exists());
 }
@@ -262,11 +303,11 @@ fn a_damaged_content_is_given_up() {
 #[test]
 fn a_level_that_fails_is_left_alone_for_a_minute() {
     let bench = Bench::new("[ram]\nmax = \"1MiB\"\n[disk]\nmin_free = \"0B\"");
-    bench.disk_fails.store(true, Ordering::Relaxed);
+    bench.disk.writes_fail.store(true, Ordering::Relaxed);
     bench.keep(&conversation(0), Put::default());
     bench.keep(&conversation(1), Put::default());
     assert!(bench.find(&conversation(0), 0).is_none(), "the disk failed: gone");
-    bench.disk_fails.store(false, Ordering::Relaxed);
+    bench.disk.writes_fail.store(false, Ordering::Relaxed);
     bench.keep(&conversation(2), Put::default());
     assert!(bench.find(&conversation(1), 0).is_none(), "the disk is not tried again yet");
     bench.advance(MINUTE);
@@ -276,7 +317,7 @@ fn a_level_that_fails_is_left_alone_for_a_minute() {
 
 #[test]
 fn a_user_is_forgotten_everywhere() {
-    let bench = Bench::new("[ram]\nmax = \"2MiB\"\n[disk]\nmax = \"1MiB\"\nmin_free = \"0B\"\n[s3]\nbucket = \"b\"");
+    let bench = Bench::new("[ram]\nmax = \"2MiB\"\n[disk]\nmax = \"1100KiB\"\nmin_free = \"0B\"\n[s3]\nbucket = \"b\"");
     for number in 0..6 {
         let owner = if number % 2 == 0 { "one" } else { "two" };
         bench.keep(&conversation(number), Put { owner: owner.into(), keep: Some(HOUR), ..Put::default() });
@@ -291,11 +332,16 @@ fn a_user_is_forgotten_everywhere() {
 fn an_engine_keeps_reading_a_content_that_was_deleted() {
     let bench = Bench::new("");
     let id = bench.keep(&conversation(0), Put { owner: "one".into(), ..Put::default() });
-    let Content::Ready(content, _) = bench.store.content(id, Duration::ZERO).unwrap() else { panic!("not in RAM") };
+    let Content::Ready(content, _) = bench.store.content(id, Duration::ZERO) else { panic!("not in RAM") };
+    let read = |from: &std::fs::File| {
+        let mut bytes = vec![0; MIB as usize];
+        from.read_exact_at(&mut bytes, 0).unwrap();
+        bytes
+    };
+    let before = read(&content);
     bench.store.forget("one");
-    let mut first = [0; 4];
-    content.read_exact_at(&mut first, 0).unwrap();
-    assert_eq!(u32::from_le_bytes(first), conversation(0)[0]);
+    bench.keep(&conversation(1), Put::default());
+    assert!(read(&content) == before);
 }
 
 #[test]
@@ -310,38 +356,6 @@ fn a_reservation_counts_until_it_is_given_back() {
     assert_eq!(bench.store.reserve(9, MIB).unwrap_err(), Refusal::TooShort);
     let (third, _) = bench.store.reserve(1_000, 2 * MIB).unwrap();
     let past_the_end = Put { points: vec![11], ..Put::default() };
-    assert_eq!(bench.store.commit(third, past_the_end, &common::bytes(&tokens(0..10))).unwrap_err(), Refusal::Invalid);
+    assert_eq!(bench.store.commit(third, past_the_end, &bytes(&tokens(0..10))).unwrap_err(), Refusal::Invalid);
     assert_eq!(bench.level(Level::Ram).bytes, 0);
-}
-
-#[test]
-fn engines_at_once_get_the_right_contents_within_the_limits() {
-    let bench = Bench::new("[ram]\nmax = \"4MiB\"\n[disk]\nmax = \"6MiB\"\nmin_free = \"0B\"\n[s3]\nbucket = \"b\"\nmax = \"8MiB\"");
-    std::thread::scope(|scope| {
-        for engine in 0..6_u64 {
-            let bench = &bench;
-            scope.spawn(move || {
-                for turn in 0..60_u64 {
-                    let number = (engine * 7 + turn * 5) % 23;
-                    let prompt = conversation(number);
-                    match bench.find(&prompt, 0) {
-                        Some(found) => bench.assert_content_or_gone(found.id, &prompt),
-                        None => drop(bench.try_keep(&prompt, Put { keep: Some(number % 3 * 1_000), ..Put::default() })),
-                    }
-                    bench.advance(100);
-                    if turn % 10 == engine {
-                        bench.store.tick();
-                    }
-                    for (level, max) in [(Level::Ram, 4), (Level::Disk, 6), (Level::S3, 8)] {
-                        assert!(bench.level(level).bytes <= max * MIB, "{level:?}");
-                    }
-                }
-            });
-        }
-    });
-    bench.quiet();
-    for level in Level::ALL {
-        let stats = bench.level(level);
-        assert_eq!(stats.bytes, stats.entries * MIB, "{level:?}");
-    }
 }

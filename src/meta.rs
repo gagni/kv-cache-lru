@@ -1,20 +1,36 @@
 //! The metadata on disk (SQLite): what the daemon finds again after a restart.
 
 use crate::digest::Digest;
-use crate::index::{Copies, Entry, Presence};
+use crate::index::{Copies, Entry, Point, Presence};
 use crate::policy::Level;
 use crate::tiers::Id;
 use rusqlite::{Connection, Row, Transaction, params};
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
 
 /// In the order of their dates; `user_version` counts those already applied.
-const MIGRATIONS: &[&str] = &[include_str!("../migrations/20270101_entries.sql")];
+const MIGRATIONS: &[&str] =
+    &[include_str!("../migrations/20270101_entries.sql"), include_str!("../migrations/20270101_packs.sql")];
 
-/// Bytes of a point: its position and its digest.
-const POINT: usize = 8 + size_of::<Digest>();
+const DIGEST: usize = size_of::<Digest>();
+/// Bytes of a point: its position, its digest and its file.
+const POINT: usize = 8 + 2 * DIGEST;
+/// Bytes of a block in the row of its pack: its digest, its length, and what it takes there.
+const BLOCK: usize = DIGEST + 4 + 4;
 
 pub struct Meta(Connection);
+
+/// The row of a pack.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pack {
+    pub id: Id,
+    pub level: Level,
+    /// Milliseconds since 1970.
+    pub written: u64,
+    /// The digest of each block, its length, and the bytes it takes in the pack.
+    pub blocks: Vec<(Digest, u32, u32)>,
+}
 
 impl Meta {
     pub fn open(path: &Path) -> io::Result<Meta> {
@@ -23,24 +39,42 @@ impl Meta {
         Ok(Meta(base))
     }
 
-    pub fn load(&self) -> io::Result<Vec<(Id, Entry)>> {
-        let read = || -> rusqlite::Result<Vec<(Id, Entry)>> {
-            let mut select = self.0.prepare("SELECT * FROM entries")?;
-            select.query_map([], entry)?.collect()
+    /// Every entry, without its blocks, and the digests of those.
+    pub fn entries(&self) -> io::Result<Vec<(Id, Entry, Vec<Digest>)>> {
+        let read = || -> rusqlite::Result<Vec<_>> {
+            self.0.prepare("SELECT * FROM entries")?.query_map([], entry)?.collect()
         };
         read().map_err(io::Error::other)
     }
 
-    pub fn save(&self, id: Id, entry: &Entry) -> io::Result<()> {
-        save(&self.0, id, entry).map_err(io::Error::other)
+    /// In the order they were written.
+    pub fn packs(&self) -> io::Result<Vec<Pack>> {
+        let read = || -> rusqlite::Result<Vec<_>> {
+            self.0.prepare("SELECT * FROM packs ORDER BY written_ms")?.query_map([], pack)?.collect()
+        };
+        read().map_err(io::Error::other)
     }
 
-    /// Several rows at the cost of one.
-    pub fn save_all<'a>(&mut self, entries: impl Iterator<Item = (Id, &'a Entry)>) -> io::Result<()> {
+    /// The whole row of an entry; `blocks`: the digests of its blocks, one after the other.
+    pub fn save(&self, id: Id, entry: &Entry, blocks: &[u8]) -> io::Result<()> {
+        save(&self.0, id, entry, blocks).map_err(io::Error::other)
+    }
+
+    pub fn save_pack(&self, pack: &Pack) -> io::Result<()> {
+        let bytes = |(digest, length, bytes): &(Digest, u32, u32)| [&digest[..], &length.to_le_bytes(), &bytes.to_le_bytes()].concat();
+        let blocks: Vec<u8> = pack.blocks.iter().flat_map(bytes).collect();
+        let row = params![pack.id as i64, pack.level as i64, pack.written as i64, blocks];
+        self.run("INSERT INTO packs (id, level, written_ms, blocks) VALUES (?1, ?2, ?3, ?4)", row)
+    }
+
+    /// What a use changes in the rows of these entries, at the cost of one.
+    pub fn touch<'a>(&mut self, entries: impl Iterator<Item = (Id, &'a Entry)>) -> io::Result<()> {
         let write = || {
             let batch: Transaction = self.0.transaction()?;
+            let update = "UPDATE entries SET used_ms = ?2, score = ?3, kept_until_ms = ?4, home = ?5 WHERE id = ?1";
             for (id, entry) in entries {
-                save(&batch, id, entry)?;
+                let (used, kept_until) = (entry.used as i64, entry.kept_until as i64);
+                batch.prepare_cached(update)?.execute(params![id as i64, used, entry.score, kept_until, entry.home as i64])?;
             }
             batch.commit()
         };
@@ -48,8 +82,16 @@ impl Meta {
     }
 
     pub fn delete(&self, id: Id) -> io::Result<()> {
-        let mut delete = self.0.prepare_cached("DELETE FROM entries WHERE id = ?1").map_err(io::Error::other)?;
-        delete.execute([id as i64]).map(drop).map_err(io::Error::other)
+        self.run("DELETE FROM entries WHERE id = ?1", params![id as i64])
+    }
+
+    pub fn delete_pack(&self, id: Id) -> io::Result<()> {
+        self.run("DELETE FROM packs WHERE id = ?1", params![id as i64])
+    }
+
+    fn run(&self, statement: &str, values: impl rusqlite::Params) -> io::Result<()> {
+        let done = self.0.prepare_cached(statement).and_then(|mut statement| statement.execute(values));
+        done.map(drop).map_err(io::Error::other)
     }
 }
 
@@ -66,15 +108,12 @@ fn migrate(base: &mut Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-fn save(base: &Connection, id: Id, entry: &Entry) -> rusqlite::Result<()> {
-    let points: Vec<u8> = entry
-        .points
-        .iter()
-        .flat_map(|(position, digest)| position.to_le_bytes().into_iter().chain(*digest))
-        .collect();
+fn save(base: &Connection, id: Id, entry: &Entry, blocks: &[u8]) -> rusqlite::Result<()> {
+    let bytes = |point: &Point| [&point.position.to_le_bytes()[..], &point.digest, &point.file].concat();
+    let points: Vec<u8> = entry.points.iter().flat_map(bytes).collect();
     let mut insert = base.prepare_cached(
-        "INSERT OR REPLACE INTO entries (id, space, owner, shared, tokens, turn, points, bytes, checksum, read_seconds,
-            created_ms, used_ms, score, kept_until_ms, home, on_disk, on_s3)
+        "INSERT OR REPLACE INTO entries (id, space, owner, shared, tokens, turn, points, bytes, read_seconds,
+            created_ms, used_ms, score, kept_until_ms, home, on_disk, on_s3, blocks)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
     )?;
     insert.execute(params![
@@ -86,7 +125,6 @@ fn save(base: &Connection, id: Id, entry: &Entry) -> rusqlite::Result<()> {
         entry.turn as i64,
         points,
         entry.bytes as i64,
-        entry.checksum as i64,
         entry.read_seconds,
         entry.created as i64,
         entry.used as i64,
@@ -95,47 +133,72 @@ fn save(base: &Connection, id: Id, entry: &Entry) -> rusqlite::Result<()> {
         entry.home as i64,
         entry.copies.has(Level::Disk),
         entry.copies.has(Level::S3),
+        blocks,
     ])?;
     Ok(())
 }
 
-fn entry(row: &Row) -> rusqlite::Result<(Id, Entry)> {
+fn entry(row: &Row) -> rusqlite::Result<(Id, Entry, Vec<Digest>)> {
     let number = |name| row.get::<_, i64>(name).map(|number| number as u64);
-    let points: Vec<u8> = row.get("points")?;
-    let points = points.as_chunks::<POINT>().0.iter().map(|point| {
-        let (mut position, mut digest) = ([0; 8], Digest::default());
-        position.copy_from_slice(&point[..8]);
-        digest.copy_from_slice(&point[8..]);
-        (u64::from_le_bytes(position), digest)
-    });
+    let (points, blocks): (Vec<u8>, Vec<u8>) = (row.get("points")?, row.get("blocks")?);
+    let point = |bytes: &[u8; POINT]| Point {
+        position: u64::from_le_bytes(part(bytes, 0)),
+        digest: part(bytes, 8),
+        file: part(bytes, 8 + DIGEST),
+    };
     let mut copies = Copies::NONE;
     for (level, column) in [(Level::Disk, "on_disk"), (Level::S3, "on_s3")] {
         if row.get(column)? {
             copies[level] = Presence::Present;
         }
     }
-    let home = number("home")? as usize;
     let entry = Entry {
         space: row.get("space")?,
         owner: row.get("owner")?,
         shared: row.get("shared")?,
         tokens: number("tokens")?,
         turn: number("turn")?,
-        points: points.collect(),
+        points: points.as_chunks::<POINT>().0.iter().map(point).collect(),
         bytes: number("bytes")?,
-        checksum: number("checksum")?,
+        blocks: Arc::default(),
+        whole: None,
         read_seconds: row.get("read_seconds")?,
         created: number("created_ms")?,
         used: number("used_ms")?,
         score: row.get("score")?,
         kept_until: number("kept_until_ms")?,
-        home: Level::ALL.get(home).copied().unwrap_or(Level::Ram),
+        home: level(number("home")?),
         copies,
-        content: None,
         leaving: None,
+        next_try: 0,
         late: false,
     };
-    Ok((number("id")?, entry))
+    Ok((number("id")?, entry, blocks.as_chunks::<DIGEST>().0.to_vec()))
+}
+
+fn pack(row: &Row) -> rusqlite::Result<Pack> {
+    let number = |name| row.get::<_, i64>(name).map(|number| number as u64);
+    let blocks: Vec<u8> = row.get("blocks")?;
+    let block = |bytes: &[u8; BLOCK]| {
+        (part(bytes, 0), u32::from_le_bytes(part(bytes, DIGEST)), u32::from_le_bytes(part(bytes, DIGEST + 4)))
+    };
+    Ok(Pack {
+        id: number("id")?,
+        level: level(number("level")?),
+        written: number("written_ms")?,
+        blocks: blocks.as_chunks::<BLOCK>().0.iter().map(block).collect(),
+    })
+}
+
+fn level(number: u64) -> Level {
+    Level::ALL.get(number as usize).copied().unwrap_or(Level::Ram)
+}
+
+/// `N` bytes of a row, from `start` on.
+fn part<const N: usize>(bytes: &[u8], start: usize) -> [u8; N] {
+    let mut part = [0; N];
+    part.copy_from_slice(&bytes[start..start + N]);
+    part
 }
 
 #[cfg(test)]
@@ -151,13 +214,20 @@ mod tests {
         kept.copies[Level::S3] = Presence::Present;
         kept.home = Level::S3;
         let mut meta = Meta::open(&path).unwrap();
-        meta.save(u64::MAX, &kept).unwrap();
-        meta.save(2, &entry("other", &[(5, 5)])).unwrap();
+        meta.save(u64::MAX, &kept, &[7; 2 * DIGEST]).unwrap();
+        meta.save(2, &entry("other", &[(5, 5)]), &[]).unwrap();
         meta.delete(2).unwrap();
-        kept.used += 1;
-        meta.save_all([(u64::MAX, &kept)].into_iter()).unwrap();
+        (kept.used, kept.score, kept.kept_until, kept.home) = (kept.used + 1, 9.5, 11, Level::Disk);
+        meta.touch([(u64::MAX, &kept)].into_iter()).unwrap();
+        let pack = |id, written| Pack { id, level: Level::Disk, written, blocks: vec![([3; 16], 20_000, 9_000), ([4; 16], 1, 2)] };
+        for (id, written) in [(u64::MAX, 7), (1, 9), (2, 8)] {
+            meta.save_pack(&pack(id, written)).unwrap();
+        }
+        meta.delete_pack(2).unwrap();
         drop(meta);
-        let found = Meta::open(&path).unwrap().load().unwrap();
-        assert_eq!(format!("{found:?}"), format!("{:?}", [(u64::MAX, kept)]));
+        let meta = Meta::open(&path).unwrap();
+        let expected = [(u64::MAX, kept, vec![[7; DIGEST]; 2])];
+        assert_eq!(format!("{:?}", meta.entries().unwrap()), format!("{expected:?}"));
+        assert_eq!(meta.packs().unwrap(), [pack(u64::MAX, 7), pack(1, 9)]);
     }
 }

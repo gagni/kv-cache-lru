@@ -3,6 +3,7 @@
 use kv_cache_lru::client::Client;
 use kv_cache_lru::config::Config;
 use kv_cache_lru::store::Store;
+use kv_cache_lru::tiers::ram;
 use kv_cache_lru::wire::Fields;
 use kv_cache_lru::{log, metrics, server};
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
@@ -53,6 +54,7 @@ fn serve(settings: &Path) -> Result<(), Failure> {
     // each content in RAM is an open file
     let files = getrlimit(Resource::Nofile);
     setrlimit(Resource::Nofile, Rlimit { current: files.maximum, maximum: files.maximum })?;
+    ram::stay_out_of_the_heap();
     let config = Config::read(settings)?;
     let listener = server::listen(&config.socket)?;
     let page = (!config.metrics.is_empty()).then(|| TcpListener::bind(&config.metrics)).transpose()?;

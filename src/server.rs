@@ -20,7 +20,7 @@ const LONGEST_WAIT: u64 = 60_000;
 const OPS: &[&str] = &["reserve", "commit", "find", "open", "forget", "stats"];
 
 /// What is sent back: the fields, the body, and the descriptor of a content.
-type Answer = (Fields, Vec<u8>, Option<File>);
+type Answer = (Fields, Vec<u8>, Option<Arc<File>>);
 
 /// The socket of a daemon; one left by a daemon that stopped is replaced.
 pub fn listen(path: &Path) -> io::Result<UnixListener> {
@@ -76,7 +76,7 @@ impl Connection<'_> {
             let op = OPS.iter().copied().find(|op| *op == frame.fields.text("op")).unwrap_or("unknown");
             let (fields, body, file) = self.answer(op, &frame, &request);
             self.store.metrics.requests.with_label_values(&[op]).observe(started.elapsed().as_secs_f64());
-            wire::send(engine, &fields, &body, file.as_ref())?;
+            wire::send(engine, &fields, &body, file.as_deref())?;
         }
         Ok(())
     }
@@ -112,7 +112,7 @@ impl Connection<'_> {
         let bytes = fields.number("bytes").ok_or(Refusal::Invalid)?;
         let (ticket, file) = self.store.reserve(fields.number("tokens").ok_or(Refusal::Invalid)?, bytes)?;
         self.tickets.push(ticket);
-        Ok((Fields::default().with("ticket", tiers::name(ticket)), Vec::new(), Some(file)))
+        Ok((Fields::default().with("ticket", tiers::name(ticket)), Vec::new(), Some(Arc::new(file))))
     }
 
     fn commit(&mut self, frame: &Frame, request: &str) -> Result<Answer, Refusal> {
@@ -167,11 +167,11 @@ impl Connection<'_> {
         let id = tiers::id(fields.text("id")).ok_or(Refusal::Invalid)?;
         let wait = Duration::from_millis(fields.number("wait_ms").unwrap_or(0).min(LONGEST_WAIT));
         Ok(match self.store.content(id, wait) {
-            Ok(Content::Ready(file, bytes)) => {
+            Content::Ready(file, bytes) => {
                 (Fields::default().with("state", "ready").with("bytes", bytes), Vec::new(), Some(file))
             }
-            Ok(Content::Coming) => (Fields::default().with("state", "coming"), Vec::new(), None),
-            Ok(Content::Gone) | Err(_) => (Fields::default().with("state", "gone"), Vec::new(), None),
+            Content::Coming => (Fields::default().with("state", "coming"), Vec::new(), None),
+            Content::Gone => (Fields::default().with("state", "gone"), Vec::new(), None),
         })
     }
 }
