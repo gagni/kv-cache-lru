@@ -11,7 +11,7 @@ through the socket. The contexts outlive the engine, and those on disk or on S3 
 | --- | --- |
 | [Strata](https://github.com/Niko1221/Strata) (DeepSeek V4.1 Flash) | works in our own build, see [Measured](#measured); that change is not published |
 | [SGLang](#sglang) | a storage for its HiCache, without a change to SGLang; tested on a processor, not yet with a card |
-| [loco](https://github.com/gagni/loco) (Bienenelfe-Mini, LFM3, Qwen, on a processor) | an option of its server, `store=unix:<socket>`, see [Measured](#conversations-of-loco); not in its published release yet |
+| [loco](https://github.com/gagni/loco) (Bienenelfe-Mini, LFM3, Qwen, on a processor) | an option of its server, `loco serve --store unix:<socket>`, see [Measured](#conversations-of-loco) |
 | vLLM | not connected yet |
 
 ## What it does
