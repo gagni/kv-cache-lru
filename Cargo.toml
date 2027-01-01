@@ -1,0 +1,40 @@
+[package]
+name = "kv-cache-lru"
+version = "0.1.0"
+edition = "2024"
+description = "One manager for the KV caches of inference engines: RAM, disk and S3, with storage policies, guarantees and size limits"
+license = "MIT"
+repository = "https://github.com/gagni/kv-cache-lru"
+publish = false
+
+[dependencies]
+blake3 = "1.8"
+object_store = { version = "0.14", default-features = false, features = ["aws"] }
+prometheus = { version = "0.14", default-features = false, features = ["process"] }
+ring = "0.17"
+rusqlite = { version = "0.44", features = ["bundled"] }
+rustix = { version = "1.1", features = ["fs", "net", "process"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+signal-hook = "0.4"
+tokio = { version = "1", features = ["rt-multi-thread"] }
+toml = "1"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[[test]]
+name = "tiers"
+path = "tests/integration/tiers.rs"
+
+[[test]]
+name = "daemon"
+path = "tests/integration/daemon.rs"
+
+[[test]]
+name = "s3"
+path = "tests/integration/s3.rs"
+
+[profile.release]
+debug = "line-tables-only"

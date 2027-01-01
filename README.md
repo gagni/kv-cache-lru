@@ -1,0 +1,145 @@
+# kv-cache-lru
+
+One manager, in Rust, for what language model servers have already read: the KV states of conversations and of the starts they
+share (prefill, prefix and radix caches). It keeps them in RAM, on disk and on S3, decides which one stays where, and deletes
+what is too old, unused or too large. The engines ask it before they read a prompt.
+
+One daemon runs on each machine. An engine talks to it over a Unix socket and gets the contents as shared memory, without a copy
+through the socket. The contexts outlive the engine, and those on disk or on S3 outlive the daemon.
+
+| Engine | State |
+| --- | --- |
+| [Strata](https://github.com/Niko1221/Strata) (DeepSeek V4.1 Flash) | works in our own build, see [Measured](#measured); that change is not published |
+| SGLang, vLLM | not connected yet: they keep their caches by pages, for which the daemon has no operation today |
+
+## What it does
+
+- **Three levels.** RAM holds what was used a moment ago or is used often, the disk the rest, S3 what the disk has no room for. A
+  content is copied lower ten seconds after it came (at once when it is guaranteed), so leaving RAM costs nothing.
+- **Who leaves first.** Each entry has one score that mixes how recent and how frequent its uses are: a use counts half after
+  `half_life`. The lowest score leaves a full level first.
+- **Limits.** A size for each level, a free space always left on the disk, a time without use for each level, and an age at which
+  everything is deleted. What exceeds a limit is purged.
+- **From how many tokens.** `min_tokens` for each level. Besides, a context is kept on disk or on S3, and taken back from there,
+  only when that is `min_gain` times faster than reading its tokens again: the daemon measures each level when it starts and
+  corrects the figure with each load; the engine says how fast it reads.
+- **A user's guarantee.** A context can be promised for a time after its last use. It then goes down the levels if room is needed,
+  to S3 at the lowest, and neither room nor idleness deletes it before that time. The promise is refused (the context is kept without it) once
+  guaranteed contexts hold `share` of the level they would end in.
+- **Conversations.** The next turn of a conversation replaces the previous one, and takes its guarantee over. A start common to
+  many people belongs to nobody and is kept once.
+- **Safety.** Contents written outside RAM carry a checksum. With `KV_CACHE_LRU_KEY` they are encrypted (AES-256-GCM), on disk and on
+  S3; S3 is refused without a key unless the settings say so. A damaged content is given up and read again by the engine, never
+  served. Users are stored as digests, prompts only as digests of their tokens.
+
+## Run it
+
+```bash
+npm run build                                          # or cargo build --release: target/release/kv-cache-lru
+cp kv-cache-lru.example.toml /etc/kv-cache-lru.toml    # every setting, with its default
+kv-cache-lru serve                                     # the daemon; SIGTERM writes what is only in RAM, then stops it
+kv-cache-lru stats                                     # what each level holds, as JSON
+kv-cache-lru forget someone@example.com                # deletes every context of a user
+```
+
+With Docker, in a container of its own, so that it stays when an engine restarts:
+
+```bash
+docker build -t kv-cache-lru .
+docker run -d --name kv-cache-lru --restart unless-stopped -v ./kv-cache-lru.toml:/etc/kv-cache-lru.toml:ro \
+  -v kv-cache-lru-run:/run/kv-cache-lru -v kv-cache-lru-store:/var/lib/kv-cache-lru kv-cache-lru
+```
+
+Then mount `kv-cache-lru-run` in the engine's container; nothing else is shared (the contents are passed as open files). The daemon
+runs there as user 10001: an engine that is not root needs that group to open the socket.
+
+On a server reached over SSH, from a clone of this repository:
+
+```bash
+npm run deploy -- <host> build                     # the image of the last commit, built on the server
+npm run deploy -- <host> start my-settings.toml    # also: status, stop
+```
+
+| Environment | What for |
+| --- | --- |
+| `KV_CACHE_LRU_KEY` | 64 hexadecimal digits: encrypts the disk and S3 |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | the bucket |
+
+`/metrics` (Prometheus) and `/health` are on port 8888: hits, misses and tokens by level, seconds of reading saved, bytes and
+entries against their limits, time of the moves, departures and their reason, refusals.
+
+## Inputs and outputs
+
+An engine gives the tokens of a context with its content, the positions it can start again from, the time reading took, and
+optionally the user and the guarantee. For a prompt, it gets the longest stored start worth loading: its position, its level, the
+time to wait, then the content. The full contract is in [RULES.md](RULES.md).
+
+The C++ client is one header, [`clients/cpp/kv_cache_lru.hpp`](clients/cpp/kv_cache_lru.hpp), without dependency:
+
+```cpp
+kv_cache_lru::Client client("/run/kv-cache-lru/kv.sock", "deepseek-v4.1-flash/build-and-settings");
+
+kv_cache_lru::State state;          // after an answer: returns at once, a thread sends it
+state.tokens = tokens;
+state.points = {tokens.size() - 1}; // where the engine can start again from, besides the end
+state.content = bytes;
+state.read_s = 9.5;
+state.owner = "someone", state.keep_s = 3600;   // sure to stay for an hour after its last use
+client.keep(std::move(state));
+
+kv_cache_lru::Found found;          // before a prompt is read
+kv_cache_lru::Content content;
+if (client.find(prompt, already_have, prompt.size() - 1, tokens_per_second, -1, found) &&
+    client.open(found, 1000, content) == kv_cache_lru::Fetch::ready)
+    load(content.data(), content.size(), found.at);
+```
+
+## Measured
+
+On one A100 80 GB (2027-01-01), DeepSeek V4.1 Flash in Strata, 8 places of 131,072 tokens, no mark from the client. Median wait
+for the first word; "before" is the same engine without these changes. Finding the common starts is a change of the engine, useful
+without the daemon too; the daemon adds the conversations that lost their place, and everything after a restart.
+
+| Case | Before | The engine finds the common starts | The same, with kv-cache-lru |
+| --- | ---: | ---: | ---: |
+| a document of 30,000 tokens, first person | 10.4 s | 9.9 s | 10.3 s |
+| the same document, 3 other people in turn | 8.1 s | 0.36 s | 0.39 s |
+| 8 people at once on a document nobody has read | 61 s | 10.8 s | 11.9 s |
+| instructions of 2,700 tokens, third use and after | 1.6 s | 0.14 s | 0.14 s |
+| 12 conversations on 8 places, coming back | 1.9 s | 1.9 s | 0.17 s |
+| a conversation of 106,000 tokens after a restart of the engine | 24 s | 24 s | 0.48 s |
+| the same after a restart of the engine and of the daemon, from the disk | 24 s | 24 s | 0.62 s |
+| a short question while a document of 110,000 tokens is read | 5.8 s | 5.9 s | 6.0 s |
+
+12 people for 3 minutes, half of them on a text they share, who leave one time in four (RAM of the daemon limited to 300 MiB, daemon
+restarted in the middle): 132 answers and a first word after 5.9 s (26 s at most), against 64 answers and 15.7 s (82 s at most)
+before. No wrong answer, no failure.
+
+The 24 s after a restart are what the same conversation took to be read the first time: without the daemon, it is read again.
+
+The daemon alone, on a busy 96-core server: a context of 30,000 tokens (57 MB) is found in under 1 ms and mapped in 2 ms from RAM,
+42 ms from a file the system still had in memory; one of 250,000 tokens (321 MB) in 10 ms and 0.2 s. `clients/cpp/speed.cpp`
+prints these figures. The network disk of the A100's server gave 0.75 GB/s to real reads.
+
+Not measured: S3 at a cloud provider. The S3 level was checked against a local S3 server (a round trip, a wrong key refused).
+
+## Develop
+
+```bash
+npm run test:ci                        # clippy, unit and integration tests (the C++ client included)
+npm run remote -- <host> [test|build]  # the same on another machine over SSH
+KV_CACHE_LRU_S3_ENDPOINT=... npm run test:s3
+```
+
+| Folder | What |
+| --- | --- |
+| `src/policy.rs`, `src/speed.rs` | the score, the limits, what is worth loading |
+| `src/store/` | the entries, the room of each level, the moves, the cleaner |
+| `src/tiers/` | RAM (memfd), disk, S3, encryption |
+| `src/server.rs`, `src/wire.rs` | the socket and its messages |
+| `migrations/` | the SQLite metadata |
+| `scripts/` | the checks and the daemon on another machine, over SSH |
+
+## Licence
+
+[MIT](LICENSE).

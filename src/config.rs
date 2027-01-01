@@ -1,0 +1,220 @@
+//! The settings file (TOML). `kv-cache-lru.example.toml` shows every setting with its default.
+
+use crate::policy::{LEVELS, Policy};
+use crate::units::{Size, Span};
+use serde::Deserialize;
+use std::path::{Path, PathBuf};
+
+const DAY: u64 = 86_400_000;
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    /// Holds the metadata and, with a `[disk]` section, the contents.
+    pub dir: PathBuf,
+    pub socket: PathBuf,
+    /// Address of `/metrics`, empty for none.
+    pub metrics: String,
+    /// Everything is deleted at this age, used or not.
+    pub max_age: Span,
+    /// Time after which a use counts half in the score that says who leaves first.
+    pub half_life: Span,
+    /// Age at which what is in RAM is copied lower, so that leaving RAM costs nothing and a crash loses little.
+    pub write_after: Span,
+    pub ram: Ram,
+    pub disk: Option<Disk>,
+    pub s3: Option<S3>,
+    pub guarantee: Guarantee,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Ram {
+    pub max: Size,
+    pub idle: Span,
+    pub min_tokens: u64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Disk {
+    pub max: Size,
+    pub idle: Span,
+    pub min_tokens: u64,
+    pub min_gain: f64,
+    /// Free space always left to the rest of the machine.
+    pub min_free: Size,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct S3 {
+    pub bucket: String,
+    /// Folder of this daemon in the bucket: what it does not know there is deleted at the start.
+    pub prefix: String,
+    /// Address of the service, empty for AWS.
+    pub endpoint: String,
+    pub region: String,
+    pub max: Size,
+    pub idle: Span,
+    pub min_tokens: u64,
+    pub min_gain: f64,
+    /// `false` allows contents in clear when `KV_CACHE_LRU_KEY` is not set.
+    pub encrypt: bool,
+}
+
+/// How long a user's context is sure to stay, in RAM or lower.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Guarantee {
+    /// For the requests that ask for nothing, counted from the last use; zero for none.
+    pub default: Span,
+    /// The longest a request can ask for.
+    pub longest: Span,
+    /// Part of each level that guaranteed contexts can take.
+    pub share: f64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            dir: "/var/lib/kv-cache-lru".into(),
+            socket: "/run/kv-cache-lru/kv.sock".into(),
+            metrics: "0.0.0.0:8888".into(),
+            max_age: Span(30 * DAY),
+            half_life: Span(600_000),
+            write_after: Span(10_000),
+            ram: Ram::default(),
+            disk: None,
+            s3: None,
+            guarantee: Guarantee::default(),
+        }
+    }
+}
+
+impl Default for Ram {
+    fn default() -> Self {
+        Ram { max: Size(8 << 30), idle: Span(DAY / 24), min_tokens: 0 }
+    }
+}
+
+impl Default for Disk {
+    fn default() -> Self {
+        Disk {
+            max: Size(20 << 30),
+            idle: Span(7 * DAY),
+            min_tokens: 1024,
+            min_gain: 2.0,
+            min_free: Size(20 << 30),
+        }
+    }
+}
+
+impl Default for S3 {
+    fn default() -> Self {
+        S3 {
+            bucket: String::new(),
+            prefix: "kv-cache-lru".into(),
+            endpoint: String::new(),
+            region: "us-east-1".into(),
+            max: Size(200 << 30),
+            idle: Span(30 * DAY),
+            min_tokens: 1024,
+            min_gain: 2.0,
+            encrypt: true,
+        }
+    }
+}
+
+impl Default for Guarantee {
+    fn default() -> Self {
+        Guarantee { default: Span(0), longest: Span(7 * DAY), share: 0.5 }
+    }
+}
+
+impl Config {
+    pub fn read(path: &Path) -> Result<Config, String> {
+        let text = std::fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        Config::parse(&text).map_err(|error| format!("{}: {error}", path.display()))
+    }
+
+    pub fn parse(text: &str) -> Result<Config, String> {
+        let config: Config = toml::from_str(text).map_err(|error| error.to_string())?;
+        config.check()?;
+        Ok(config)
+    }
+
+    fn check(&self) -> Result<(), String> {
+        let gains = [self.disk.as_ref().map(|disk| disk.min_gain), self.s3.as_ref().map(|s3| s3.min_gain)];
+        if gains.iter().flatten().any(|gain| !gain.is_finite() || *gain < 0.0) {
+            return Err("min_gain must be a positive number".into());
+        }
+        if !(0.0..=1.0).contains(&self.guarantee.share) {
+            return Err("guarantee.share must be between 0 and 1".into());
+        }
+        if self.guarantee.longest.0 > self.max_age.0 || self.guarantee.default.0 > self.guarantee.longest.0 {
+            return Err("guarantee.default <= guarantee.longest <= max_age is expected".into());
+        }
+        if self.s3.as_ref().is_some_and(|s3| s3.bucket.is_empty() || s3.prefix.trim_matches('/').is_empty()) {
+            return Err("s3.bucket and s3.prefix must be given".into());
+        }
+        Ok(())
+    }
+
+    /// The rules of each level, in the order of `Level::ALL`.
+    pub fn policies(&self) -> [Policy; LEVELS] {
+        let ram = Policy {
+            max: self.ram.max.0,
+            idle: self.ram.idle.0,
+            min_tokens: self.ram.min_tokens,
+            min_gain: 0.0,
+        };
+        let disk = self.disk.as_ref().map_or(Policy::UNUSED, |disk| Policy {
+            max: disk.max.0,
+            idle: disk.idle.0,
+            min_tokens: disk.min_tokens,
+            min_gain: disk.min_gain,
+        });
+        let s3 = self.s3.as_ref().map_or(Policy::UNUSED, |s3| Policy {
+            max: s3.max.0,
+            idle: s3.idle.0,
+            min_tokens: s3.min_tokens,
+            min_gain: s3.min_gain,
+        });
+        [ram, disk, s3]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_example_shows_the_defaults() {
+        let example = Config::parse(include_str!("../kv-cache-lru.example.toml")).unwrap();
+        let sections = "[disk]\n[s3]\nbucket = \"my-bucket\"";
+        assert_eq!(format!("{example:?}"), format!("{:?}", Config::parse(sections).unwrap()));
+    }
+
+    #[test]
+    fn a_level_without_its_section_is_not_used() {
+        let config = Config::parse("[ram]\nmax = \"1GiB\"").unwrap();
+        let [ram, disk, s3] = config.policies();
+        assert_eq!((ram.max, disk.max, s3.max), (1 << 30, 0, 0));
+    }
+
+    #[test]
+    fn refuses_what_cannot_hold() {
+        for text in [
+            "[ram]\nmaximum = \"1GiB\"",
+            "[disk]\nmin_gain = -1.0",
+            "[guarantee]\nshare = 1.5",
+            "max_age = \"1d\"",
+            "[guarantee]\ndefault = \"8d\"",
+            "[s3]\nmax = \"1GiB\"",
+            "[s3]\nbucket = \"b\"\nprefix = \"/\"",
+        ] {
+            assert!(Config::parse(text).is_err(), "{text}");
+        }
+    }
+}

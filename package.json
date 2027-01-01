@@ -1,0 +1,15 @@
+{
+  "name": "kv-cache-lru",
+  "private": true,
+  "scripts": {
+    "build": "cargo build --release",
+    "test": "npm run test:unit && npm run test:integration",
+    "test:unit": "cargo test --lib && npm run test:scripts",
+    "test:scripts": "node --test --test-concurrency=2 tests/unit/*.test.mjs",
+    "test:integration": "cargo test --test tiers --test daemon",
+    "test:s3": "cargo test --test s3 -- --ignored --nocapture",
+    "test:ci": "cargo clippy --all-targets -- -D warnings && npm test",
+    "remote": "node scripts/remote.mjs",
+    "deploy": "node scripts/deploy.mjs"
+  }
+}

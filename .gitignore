@@ -1,0 +1,5 @@
+/target
+/node_modules
+/.cache
+# the state of our own servers
+/SSH_WORK.md

@@ -1,0 +1,39 @@
+# Every setting with its default. Sizes: KiB, MiB, GiB, TiB (or KB, MB, GB, TB). Durations: ms, s, m, h, d.
+
+dir = "/var/lib/kv-cache-lru"         # the metadata, and the contents kept on disk
+socket = "/run/kv-cache-lru/kv.sock"  # where the engines connect
+metrics = "0.0.0.0:8888"              # /metrics and /health; "" for none
+max_age = "30d"                       # everything is deleted at this age, used or not
+half_life = "10m"                     # a use counts half after this time in the score that says who leaves first
+write_after = "10s"                   # age at which what is in RAM is copied lower
+
+[ram]
+max = "8GiB"
+idle = "1h"                        # leaves RAM after this time without use
+min_tokens = 0                     # shorter contexts are not kept at all
+
+# Without this section, nothing is kept on disk.
+[disk]
+max = "20GiB"
+idle = "7d"
+min_tokens = 1024                  # shorter contexts are not kept on disk
+min_gain = 2.0                     # kept only when coming back is this many times faster than reading again
+min_free = "20GiB"                 # free space always left to the rest of the machine
+
+# Without this section, nothing is sent to S3. Access: AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.
+# Encryption: KV_CACHE_LRU_KEY, 64 hexadecimal digits; it then covers the disk too.
+[s3]
+bucket = "my-bucket"
+prefix = "kv-cache-lru"            # one folder for each daemon: what a daemon does not know in its folder is deleted
+endpoint = ""                      # "" for AWS
+region = "us-east-1"
+max = "200GiB"
+idle = "30d"
+min_tokens = 1024
+min_gain = 2.0
+encrypt = true                     # false allows contents in clear when KV_CACHE_LRU_KEY is not set
+
+[guarantee]
+default = "0s"                     # time every context is sure to stay after its last use, in RAM or lower
+longest = "7d"                     # the longest a request can ask for
+share = 0.5                        # part of each level that guaranteed contexts can take
