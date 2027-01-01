@@ -93,7 +93,8 @@ inline std::string line(const char* name, double value) {
     return line(name, std::string(text));
 }
 
-// One connection to the daemon, opened when it is needed and again a while after it broke.
+// One connection to the daemon, opened when it is needed, and again when the daemon has restarted. Only a daemon that is there
+// and does not answer in time is left alone for a while: with no daemon at all, asking again costs nothing.
 class Connection {
  public:
     explicit Connection(std::string socket) : socket_(std::move(socket)) {}
@@ -103,27 +104,35 @@ class Connection {
 
     // Sends a request and waits for its answer, `wait_ms` at most; `file` gets the descriptor that comes with it.
     bool call(const std::string& header, const void* body, size_t bytes, int wait_ms, Fields& answer, int* file = nullptr) {
-        if (!connect_() || !timeout(wait_ms)) return false;
+        if (Clock::now() < retry_ || !connect_(wait_ms)) return false;
         uint32_t lengths[2] = {(uint32_t) header.size(), (uint32_t) bytes};
         std::string start((const char*) lengths, sizeof lengths);
         start += header;
+        errno = 0;
         if (send_(start.data(), start.size()) && send_(body, bytes) && receive(answer, file)) return answer.count("refused") == 0;
-        drop();
-        retry_ = Clock::now() + std::chrono::seconds(5);
-        return false;
+        return give_up();
     }
 
  private:
-    bool connect_() {
-        if (fd_ >= 0) return true;
+    bool connect_(int wait_ms) {
+        if (fd_ >= 0 && broken()) drop();
+        if (fd_ >= 0) return timeout(wait_ms);
         sockaddr_un address{};
-        if (Clock::now() < retry_ || socket_.size() >= sizeof address.sun_path) return false;
+        if (socket_.size() >= sizeof address.sun_path) return false;
         address.sun_family = AF_UNIX;
         std::memcpy(address.sun_path, socket_.c_str(), socket_.size() + 1);
         fd_ = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-        if (fd_ >= 0 && connect(fd_, (const sockaddr*) &address, sizeof address) == 0) return true;
+        if (fd_ >= 0 && timeout(wait_ms) && connect(fd_, (const sockaddr*) &address, sizeof address) == 0) return true;
+        return give_up();
+    }
+    // Between two calls the daemon sends nothing: anything to read then is the end of the connection.
+    bool broken() const {
+        char byte;
+        return recv(fd_, &byte, 1, MSG_PEEK | MSG_DONTWAIT) >= 0 || (errno != EAGAIN && errno != EINTR);
+    }
+    bool give_up() {
+        if (errno == EAGAIN) retry_ = Clock::now() + std::chrono::seconds(5);   // (the time to answer ran out)
         drop();
-        retry_ = Clock::now() + std::chrono::seconds(5);
         return false;
     }
     void drop() {

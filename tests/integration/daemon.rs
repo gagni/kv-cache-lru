@@ -3,7 +3,7 @@
 use kv_cache_lru::client::Client;
 use kv_cache_lru::wire::{Fields, Frame};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -163,12 +163,18 @@ fn a_folder_has_one_daemon() {
 }
 
 #[test]
-fn the_cpp_client_keeps_and_finds() {
+fn the_cpp_client_keeps_and_finds_and_follows_a_restart() {
     let daemon = Daemon::start(tempfile::tempdir().unwrap());
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("clients/cpp/check.cpp");
     let program = daemon.dir.path().join("check");
     let flags = ["-std=c++17", "-O1", "-Wall", "-Wextra", "-Werror", "-pthread", "-o"];
     assert!(Command::new("c++").args(flags).arg(&program).arg(&source).status().unwrap().success());
-    let output = Command::new(&program).arg(daemon.socket()).output().unwrap();
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let started = Command::new(&program).arg(daemon.socket()).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn();
+    let mut check = started.unwrap();
+    let mut said = String::new();
+    BufReader::new(check.stdout.as_mut().unwrap()).read_line(&mut said).unwrap();
+    assert_eq!(said, "kept\n");
+    let _daemon = Daemon::start(daemon.stop());
+    check.stdin.as_mut().unwrap().write_all(b"\n").unwrap();
+    assert!(check.wait().unwrap().success());
 }

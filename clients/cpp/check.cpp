@@ -43,6 +43,25 @@ int main(int argc, char** argv) {
     found.id = "00000000000000ff";
     CHECK(client.open(found, 0, content) == kv_cache_lru::Fetch::gone);
 
+    // the daemon restarts here (tests/integration/daemon.rs): the next call finds it again at once
+    std::puts("kept");
+    std::fflush(stdout);
+    CHECK(std::getchar() == '\n');
+    CHECK(client.find(tokens, 0, 2999, 100, -1, found) && found.at == 2000 && found.level == "disk");
+
+    // a daemon that does not answer makes one call wait, not the next ones
+    const std::string silent = std::string(argv[1]) + ".silent";
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    std::snprintf(address.sun_path, sizeof address.sun_path, "%s", silent.c_str());
+    const int listener = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(bind(listener, (const sockaddr*) &address, sizeof address) == 0 && listen(listener, 8) == 0);
+    kv_cache_lru::Client ignored(silent, "cpp/check");
+    CHECK(!ignored.find(tokens, 0, 2999, 100, -1, found));
+    const auto since = std::chrono::steady_clock::now();
+    CHECK(!ignored.find(tokens, 0, 2999, 100, -1, found));
+    CHECK(std::chrono::steady_clock::now() - since < std::chrono::seconds(1));
+
     // without a daemon, nothing is found and nothing waits
     kv_cache_lru::Client alone("/nonexistent/kv.sock", "cpp/check");
     kv_cache_lru::State lost;
