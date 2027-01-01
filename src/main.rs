@@ -21,9 +21,6 @@ const USAGE: &str = "usage: kv-cache-lru serve [SETTINGS]       the daemon (defa
        kv-cache-lru stats [SOCKET]         the levels, as JSON (default: /run/kv-cache-lru/kv.sock)
        kv-cache-lru forget USER [SOCKET]   deletes every context of a user";
 
-/// Time left to write what is only in RAM: Docker kills a container 10 seconds after it asked it to stop.
-const FAREWELL: Duration = Duration::from_secs(8);
-
 type Failure = Box<dyn std::error::Error>;
 
 fn main() -> ExitCode {
@@ -58,6 +55,7 @@ fn serve(settings: &Path) -> Result<(), Failure> {
     let config = Config::read(settings)?;
     let listener = server::listen(&config.socket)?;
     let page = (!config.metrics.is_empty()).then(|| TcpListener::bind(&config.metrics)).transpose()?;
+    let farewell = Duration::from_millis(config.farewell.0);
     let store = Store::start(config, std::env::var("KV_CACHE_LRU_KEY").ok().as_deref())?;
     if let Some(page) = page {
         let of_metrics = store.clone();
@@ -69,7 +67,7 @@ fn serve(settings: &Path) -> Result<(), Failure> {
     log::info("ready", json!({ "stats": store.stats() }));
     signals.forever().next();
     log::info("stopping", json!({ "stats": store.stats() }));
-    store.close(FAREWELL);
+    store.close(farewell);
     Ok(())
 }
 

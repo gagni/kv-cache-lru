@@ -24,7 +24,7 @@ pub struct Daemon {
     pub metrics: String,
 }
 
-const LEVELS: &str = "[ram]\nmax = \"64MiB\"\n[disk]\nmax = \"1GiB\"\nmin_free = \"0B\"\n";
+pub const LEVELS: &str = "[ram]\nmax = \"64MiB\"\n[disk]\nmax = \"1GiB\"\nmin_free = \"0B\"\n";
 
 impl Daemon {
     pub fn start(dir: TempDir) -> Daemon {

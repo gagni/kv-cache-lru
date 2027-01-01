@@ -3,7 +3,7 @@
 #[path = "common/daemon.rs"]
 mod common;
 
-use common::{BYTES, Daemon, assert_filled, find, keep, prompt};
+use common::{BYTES, Daemon, LEVELS, assert_filled, find, keep, prompt};
 use kv_cache_lru::wire::Fields;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -47,6 +47,14 @@ fn a_context_outlives_the_daemon_and_goes_when_its_user_asks() {
     assert_eq!(find(&client, &prompt(0)).text("id"), "");
     let stats = daemon.stats();
     assert_eq!((&stats["entries"], &stats["levels"][1]["bytes"]), (&0.into(), &0.into()));
+}
+
+#[test]
+fn a_stop_waits_for_the_copies_only_as_long_as_it_may() {
+    let daemon = Daemon::with(tempfile::tempdir().unwrap(), &format!("farewell = \"0s\"\n{LEVELS}"), &[]);
+    keep(&daemon.client(), &prompt(0), &[7; BYTES as usize]);
+    let daemon = Daemon::start(daemon.stop());
+    assert_eq!(find(&daemon.client(), &prompt(0)).text("id"), "");
 }
 
 #[test]

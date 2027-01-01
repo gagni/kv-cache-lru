@@ -82,7 +82,8 @@ An engine that cuts its contexts in equal pages uses the operations with `_pages
   the first word can therefore tell that a text was read recently. Put the group in `space` where that matters.
 - Guaranteed contexts count whole against `guarantee.share`, whatever they have in common.
 - A guarantee holds against room, idle time and restarts, not against `max_age`, a lost disk, a `forget`, or a daemon killed before it
-  wrote (a guaranteed context is written at once; the others after `write_after`).
+  wrote (a guaranteed context is written at once; the others after `write_after`, or when it is asked to stop, within `farewell`: give it
+  longer on a slow disk, and more than that to what kills it, `docker stop -t` or `--stop-timeout`).
 
 ### S3
 

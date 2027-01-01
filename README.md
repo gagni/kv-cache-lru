@@ -10,7 +10,7 @@ through the socket. The contexts outlive the engine, and those on disk or on S3 
 | Engine | State |
 | --- | --- |
 | [Strata](https://github.com/Niko1221/Strata) (DeepSeek V4.1 Flash) | works in our own build, see [Measured](#measured); that change is not published |
-| [SGLang](#sglang) | a storage for its HiCache, without a change to SGLang; tested on a processor, not yet with a card |
+| [SGLang](#sglang) | a storage for its HiCache, without a change to SGLang; tried on a card with the first layers of two models |
 | [loco](https://github.com/gagni/loco) (Bienenelfe-Mini, LFM3, Qwen, on a processor) | an option of its server, `loco serve --store unix:<socket>`, see [Measured](#conversations-of-loco) |
 | vLLM | not connected yet |
 
@@ -47,7 +47,7 @@ through the socket. The contexts outlive the engine, and those on disk or on S3 
 ```bash
 npm run build                                          # or cargo build --release: target/release/kv-cache-lru
 cp kv-cache-lru.example.toml /etc/kv-cache-lru.toml    # every setting, with its default
-kv-cache-lru serve                                     # the daemon; SIGTERM writes what is only in RAM, then stops it
+kv-cache-lru serve                                     # the daemon; SIGTERM writes what is only in RAM (`farewell`), then stops it
 kv-cache-lru stats                                     # what each level holds, as JSON
 kv-cache-lru forget someone@example.com                # deletes every context of a user
 ```
@@ -166,6 +166,9 @@ for place, buffer in zip(found.places[:found.worth], buffers):
   far as all of them are there.
 - SGLang has the recent pages in its own RAM already: a few GiB are enough for the daemon's, give it the disk.
 - Without `hicache_storage_pass_prefix_keys`, each turn of a long conversation counts as a short context.
+- `--hicache-write-policy write_through` keeps every context at once, so that it is there after a restart of SGLang; `write_back` keeps
+  it when it leaves the card.
+- `--page-size 64` for a model that SGLang cuts in pages of one token, as Muse Glimmer: 12,000 tokens come back in 651 ms instead of 1,217.
 - With the other layouts, and for the states that SGLang gives whole (Qwen4's), each page goes through a copy.
 - It refuses at the start the pools it cannot keep: those without bytes of their own, and with several cards the ones that each rank has for
   itself beside an attention they share (multi-head latent attention).
@@ -234,7 +237,20 @@ attention, full of noise. Medians of 5; `file` and `fast_file` are SGLang's own 
 | the same from memory | 146 ms | 43 ms | 19 ms | 22 ms |
 | 100,000 tokens looked up | 4.8 ms | 5.8 ms | 4.6 ms | 2.0 ms |
 
-`tests/integration/sglang/speed.py` gives them. Both models were never served with it: no card was free for that.
+`tests/integration/sglang/speed.py` gives them.
+
+On a card, an H100 that other programs shared (2027-01-01): SGLang with the first 8 layers of each model and its draft, prompts of
+3,000 to 12,000 tokens, 24 tokens written.
+
+- **Muse Glimmer 1.5 30B**: 12,000 tokens are read in 1.8 to 2.0 s, come back from SGLang's RAM in 627 ms and from the daemon in 651 ms,
+  the writing included. The values of the first token are the same to the last digit from the card, SGLang's RAM and the daemon, and so are
+  the answers: alone, four people at once, on the next turn of a conversation, after a restart of SGLang, and once the daemon was stopped
+  (read again) then started again.
+- **Qwen4 35B-A3B**: two readings of the same prompt already differ there. Over 500 tokens, the values after a context taken from the
+  daemon are as far from a first reading (0.08 to 0.10 on average) as a second reading is (0.07 to 0.10); after a wrong context,
+  0.22 to 0.26. The same after a restart of SGLang.
+- Sending every context to the storage at once (`write_through`) instead of when it leaves the card (`write_back`) cost nothing
+  measurable on Muse: 1.82 s in both cases for a prompt of 15,000 tokens, the pool full.
 
 ### Conversations of loco
 

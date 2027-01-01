@@ -29,6 +29,8 @@ pub struct Config {
     pub half_life: Span,
     /// Age at which what is in RAM is copied lower, so that leaving RAM costs nothing and a crash loses little.
     pub write_after: Span,
+    /// How long a stop waits for what is only in RAM to be copied lower.
+    pub farewell: Span,
     /// Average size of the blocks that contents are cut in.
     pub block: Size,
     /// For every level that does not choose its own.
@@ -100,6 +102,7 @@ impl Default for Config {
             max_age: Span(30 * DAY),
             half_life: Span(600_000),
             write_after: Span(10_000),
+            farewell: Span(8_000),
             block: Size(16 << 10),
             compression: Compression::None,
             compress_from: Size(16 << 20),
