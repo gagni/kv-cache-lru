@@ -61,7 +61,7 @@ pub fn read(
         _ => why,
     };
     let range = run.range();
-    let stored = from.read(run.pack, range.clone(), bytes).map_err(lost)?;
+    let stored = from.read(&run.bucket, run.pack, range.clone(), bytes).map_err(lost)?;
     for (name, place) in &run.blocks {
         let at = (place.at - range.start) as usize;
         let kept = seal.open(&name.digest, &mut stored[at..at + place.bytes as usize]).map_err(lost)?;
@@ -78,12 +78,13 @@ pub fn read(
 /// that for the whole pack, in order.
 pub fn write(
     to: &dyn Tier,
+    bucket: &str,
     id: Id,
     batches: usize,
     close: impl Fn(&mut Scratch, usize, &mut Vec<u8>) -> io::Result<Vec<(BlockId, u32)>> + Sync,
 ) -> io::Result<Vec<(BlockId, u32)>> {
     let (mut blocks, mut part, mut next) = (Vec::new(), Vec::new(), 0);
-    to.write(id, &mut || {
+    to.write(bucket, id, &mut || {
         while part.len() < PART && next < batches {
             let count = ROUND.min(batches - next);
             let closed = lanes::map(HANDS, count, |scratch, number| {
@@ -103,7 +104,7 @@ pub fn write(
 }
 
 /// Times the load of a small content and of a large one, written for that and deleted.
-pub fn measure(level: Level, tier: &dyn Tier, seal: &Seal) -> io::Result<Speed> {
+pub fn measure(level: Level, tier: &dyn Tier, bucket: &str, seal: &Seal) -> io::Result<Speed> {
     const LARGE: usize = 8 * PART;
     let timed = |length: usize| {
         // noise: a storage that compresses or skips zeros would look faster than it is
@@ -113,7 +114,7 @@ pub fn measure(level: Level, tier: &dyn Tier, seal: &Seal) -> io::Result<Speed> 
         let names: Vec<Name> =
             blocks.iter().map(|block| Name { block: 0, digest: digest::of(block), length: block.len() as u32 }).collect();
         let id = ram::random_id();
-        let written = write(tier, id, blocks.len(), |_, number, pack| {
+        let written = write(tier, bucket, id, blocks.len(), |_, number, pack| {
             Ok(vec![(0, seal.close(&names[number].digest, blocks[number], pack)?)])
         })?;
         let mut end = 0;
@@ -121,13 +122,13 @@ pub fn measure(level: Level, tier: &dyn Tier, seal: &Seal) -> io::Result<Speed> 
             end += u64::from(bytes);
             (name, Place { pack: id, at: end - u64::from(bytes), bytes })
         });
-        let runs = Run::gather(level, places.collect());
+        let runs = Run::gather(level, places.collect(), |_| bucket.into());
         let started = Instant::now();
         let loaded = lanes::map(tier.lanes(), runs.len(), |own: &mut Scratch, number| {
             read(tier, seal, &runs[number], (&mut own.bytes, &mut own.expand), |_, _, _| Ok(()))
         });
         let seconds = started.elapsed().as_secs_f64();
-        tier.delete(id);
+        tier.delete(bucket, id);
         loaded.map(|_| seconds)
     };
     let small = timed(4096)?;
@@ -147,20 +148,20 @@ mod tests {
     struct Lengths<'a>(&'a Mutex<Vec<usize>>);
 
     impl Tier for Lengths<'_> {
-        fn write(&self, _: Id, parts: &mut Parts) -> io::Result<()> {
+        fn write(&self, _: &str, _: Id, parts: &mut Parts) -> io::Result<()> {
             while let Some(part) = parts()? {
                 self.0.lock().unwrap().push(part.len());
             }
             Ok(())
         }
-        fn read<'a>(&self, _: Id, _: Range<u64>, _: &'a mut Vec<u8>) -> io::Result<&'a mut [u8]> {
+        fn read<'a>(&self, _: &str, _: Id, _: Range<u64>, _: &'a mut Vec<u8>) -> io::Result<&'a mut [u8]> {
             Err(ErrorKind::NotFound.into())
         }
         fn lanes(&self) -> usize {
             1
         }
-        fn delete(&self, _: Id) {}
-        fn list(&self) -> io::Result<Vec<Id>> {
+        fn delete(&self, _: &str, _: Id) {}
+        fn list(&self, _: &str) -> io::Result<Vec<Id>> {
             Ok(Vec::new())
         }
         fn spare(&self) -> u64 {
@@ -171,7 +172,7 @@ mod tests {
     #[test]
     fn a_pack_goes_out_by_whole_parts() {
         let lengths = Mutex::new(Vec::new());
-        let blocks = write(&Lengths(&lengths), 1, 50, |_, number, pack| {
+        let blocks = write(&Lengths(&lengths), "", 1, 50, |_, number, pack| {
             pack.resize(1_000_000, number as u8);
             Ok(vec![(number as BlockId, 1_000_000)])
         });
@@ -187,15 +188,18 @@ mod tests {
         let disk = Disk::open(dir.path().into(), 0).unwrap();
         let content = noise(1, PART + 3_000_000);
         let blocks: Vec<&[u8]> = content.chunks(100_000).collect();
-        let written = write(&disk, 7, blocks.len(), |_, number, pack| {
+        let written = write(&disk, "", 7, blocks.len(), |_, number, pack| {
             Ok(vec![(number as BlockId, seal.close(&[0; 16], blocks[number], pack)?)])
         });
         let written = written.unwrap();
         assert!(written.iter().zip(&blocks).enumerate().all(|(number, (taken, block))| *taken == (number as u32, block.len() as u32)));
-        assert_eq!(tests::read(&disk, 7, 0..content.len() as u64).unwrap(), content);
+        assert_eq!(tests::read(&disk, "", 7, 0..content.len() as u64).unwrap(), content);
 
         let name = |block: &[u8]| Name { block: 0, digest: digest::of(block), length: block.len() as u32 };
-        let run = |name: Name, pack: Id| Run { level: Level::Disk, pack, blocks: vec![(name, Place { pack, at: 100_000, bytes: 100_000 })] };
+        let run = |name: Name, pack: Id| {
+            let blocks = vec![(name, Place { pack, at: 100_000, bytes: 100_000 })];
+            Run { level: Level::Disk, bucket: String::new(), pack, blocks }
+        };
         let reads = |run: &Run| {
             let mut scratch = Scratch::default();
             read(&disk, &seal, run, (&mut scratch.bytes, &mut scratch.expand), |_, kept, block| {
@@ -214,8 +218,8 @@ mod tests {
     fn a_level_is_measured_and_left_as_it_was() {
         let dir = tempfile::tempdir().unwrap();
         let disk = Disk::open(dir.path().into(), 0).unwrap();
-        let speed = measure(Level::Disk, &disk, &Seal::new(Some(&"5a".repeat(32))).unwrap()).unwrap();
+        let speed = measure(Level::Disk, &disk, "", &Seal::new(Some(&"5a".repeat(32))).unwrap()).unwrap();
         assert!(speed.latency > 0.0 && speed.bytes_per_second > 1e6);
-        assert!(disk.list().unwrap().is_empty());
+        assert!(disk.list("").unwrap().is_empty());
     }
 }

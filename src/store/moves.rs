@@ -3,6 +3,7 @@
 //! level where it goes as soon as it is queued: those that are there already stay, and only the others move.
 
 use super::room::noted;
+use super::start::measure;
 use super::{State, Store};
 use crate::blocks::draft::Draft;
 use crate::blocks::packs::NewPack;
@@ -97,13 +98,14 @@ impl Store {
         let (mut state, roomy) = self.make_room(state, to, need, score, PATIENCE);
         let (mut written, mut left) = (Ok(()), Vec::new());
         if let Some(entry) = state.index.get(id).filter(|_| roomy && need > 0) {
-            let how = self.policies[to as usize].compression(entry.bytes);
+            let (how, space) = (self.policies[to as usize].compression(entry.bytes), entry.space.clone());
             let batches = state.table.batches(entry.copies.lower(), &state.table.lacking(to, blocks));
             left = state.table.pin(batches.iter().filter_map(Batch::pack));
             state.promised[to as usize] += need;
             drop(state);
+            let bucket = self.bucket(to, &space);
             let started = Instant::now();
-            let pack = self.write_pack(to, Some(how), &batches);
+            let pack = bucket.and_then(|bucket| self.write_pack(to, &bucket, Some(how), &batches));
             let seconds = started.elapsed().as_secs_f64();
             state = self.lock();
             state.promised[to as usize] -= need;
@@ -136,6 +138,17 @@ impl Store {
         }
         self.sweep(&mut state, &left);
         self.end_move(state);
+    }
+
+    /// The bucket for the contents of a space. The first one tells how fast the level is, when nothing did at the start.
+    fn bucket(&self, level: Level, space: &str) -> io::Result<String> {
+        let Some(tier) = self.tier(level) else { return Ok(String::new()) };
+        let bucket = tier.bucket(space)?;
+        if !self.lock().speeds[level as usize].is_known() {
+            let speed = measure(level, tier, &bucket, &self.seal)?;
+            self.lock().speeds[level as usize] = speed;
+        }
+        Ok(bucket)
     }
 
     fn load(&self, id: Id, blocks: &[BlockId], from: Level) {
@@ -216,7 +229,8 @@ impl Store {
                 blocks.push((name.block, kept.len() as u32));
                 Ok(())
             })?;
-            let pack = NewPack { id: ram::random_id(), blocks, memory: Some(Arc::new(Memory::blocks(memory))) };
+            let memory = Some(Arc::new(Memory::blocks(memory)));
+            let pack = NewPack { id: ram::random_id(), blocks, memory, ..NewPack::default() };
             let mut state = self.lock();
             self.add_pack(&mut state, Level::Ram, pack);
             state.promised[0] -= length;

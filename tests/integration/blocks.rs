@@ -119,7 +119,7 @@ fn the_next_turn_only_writes_what_is_new() {
 
 #[test]
 fn a_pack_that_is_little_used_is_written_again() {
-    for settings in [DISK, "[s3]\nbucket = \"b\""] {
+    for settings in [DISK, "[s3]\nurl = \"s3:///b\""] {
         let (bench, level) = (Bench::new(settings), if settings == DISK { Level::Disk } else { Level::S3 });
         let first = noise(1, 3 * SIZE);
         keep_all(&bench, std::slice::from_ref(&first));
@@ -199,7 +199,7 @@ fn each_level_compresses_as_it_is_told() {
         let bench = Bench::new(&format!(
             "compress_from = \"0B\"\n[ram]\nmax = \"3500KiB\"\ncompression = \"{ram}\"
              [disk]\ncompression = \"{disk}\"\nmin_free = \"0B\"\nidle = \"1h\"
-             [s3]\nbucket = \"b\"\ncompression = \"{s3}\""
+             [s3]\nurl = \"s3:///b\"\ncompression = \"{s3}\""
         ));
         let content = compressible(1, 2 * SIZE);
         let check = |bench: &Bench, level: Level| {
@@ -304,7 +304,7 @@ fn every_conversation_on_a_document_is_found_by_its_own_words() {
 fn engines_at_once_get_the_right_contents_within_the_limits() {
     let bench = Bench::new(
         "compress_from = \"0B\"\n[ram]\nmax = \"4MiB\"\ncompression = \"zstd\"\n[disk]\nmax = \"6MiB\"\nmin_free = \"0B\"
-         [s3]\nbucket = \"b\"\nmax = \"8MiB\"\ncompression = \"zstd:3\"",
+         [s3]\nurl = \"s3:///b\"\nmax = \"8MiB\"\ncompression = \"zstd:3\"",
     );
     // three documents, 23 conversations on them, and the turns of each: 100 tokens and other bytes at the end
     let documents: Vec<_> = (0..3).map(|number| [noise(number, SIZE / 2), compressible(number, SIZE / 4)].concat()).collect();

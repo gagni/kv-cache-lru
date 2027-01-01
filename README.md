@@ -71,11 +71,33 @@ npm run deploy -- <host> start my-settings.toml    # also: status, stop
 | Environment | What for |
 | --- | --- |
 | `KV_CACHE_LRU_KEY` | 64 hexadecimal digits: encrypts the disk and S3 |
-| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | the bucket |
+| `KV_CACHE_LRU_S3_URL` | the [address of S3](#s3); wins over the one of the settings, and turns S3 on without an `[s3]` section |
+| `KV_CACHE_LRU_S3_BUCKET` | one bucket for every model, when the address names none |
+
+`deploy` gives the daemon those that are set where it runs.
 
 `/metrics` (Prometheus) and `/health` are on port 8888: hits, misses and tokens by level, seconds of reading saved, bytes and
 entries against their limits, what the contents would take without shared blocks (`content_bytes`), time of the moves, departures and
 their reason, refusals.
+
+### S3
+
+One address says where S3 is and how to enter: `s3://KEY:SECRET@SERVICE/BUCKET/FOLDER`, in `s3.url` or in `KV_CACHE_LRU_S3_URL`. Without
+a bucket, each model has its own, named after it, which the daemon makes with the first context it sends there.
+
+| Address | Where the contexts of `deepseek-v4.1-flash` go |
+| --- | --- |
+| `s3://KEY:SECRET@s3.example.com/?region=eu` | the bucket `deepseek-v4-1-flash` of that service |
+| `s3://KEY:SECRET@/?region=eu-west-3` | the same bucket at AWS, which an address without a service means |
+| `s3://KEY:SECRET@s3.example.com/caches?region=eu` | the bucket `caches`, with those of every model; made if it is missing |
+| `s3://KEY:SECRET@localhost:9000/?ssl=false` | a service without TLS |
+
+- What comes before the first `/` is the service, never a bucket.
+- In the key and in the secret, write `/`, `?` and `%` as `%2F`, `%3F` and `%25`. Temporary keys add `&session_token=...`.
+- Nothing else is read, no `AWS_*` variable either. Without a key, the requests are not signed.
+- Several machines can use the same address: each daemon writes in a folder of its own.
+
+The rights that the key needs, and what happens when someone else has a bucket of that name: [RULES.md](RULES.md#s3).
 
 ## Inputs and outputs
 
@@ -154,14 +176,14 @@ slower than zstd, then on a disk that is too small, and in RAM last. Other engin
 
 `clients/cpp/speed.cpp` times a daemon from an engine's side.
 
-Not measured: S3 at a cloud provider. The S3 level was checked against a local S3 server.
+Not measured: S3 at a cloud provider. The S3 level was checked against two local servers, one of which checks the signatures.
 
 ## Develop
 
 ```bash
 npm run test:ci                        # clippy, unit and integration tests (the C++ client included)
 npm run remote -- <host> [test|build]  # the same on another machine over SSH
-KV_CACHE_LRU_TEST_S3_ENDPOINT=... KV_CACHE_LRU_TEST_S3_BUCKET=... npm run test:s3
+KV_CACHE_LRU_TEST_S3_URL=s3://... npm run test:s3    # makes buckets of its own there, and deletes them
 ```
 
 | Folder | What |

@@ -8,11 +8,13 @@ repository = "https://github.com/gagni/kv-cache-lru"
 publish = false
 
 [dependencies]
+base64 = "0.23"
 blake3 = "1.8"
 fastcdc = "5"
 libc = "0.2"
 memmap2 = "0.9"
 object_store = { version = "0.14", default-features = false, features = ["aws"] }
+percent-encoding = "2"
 prometheus = { version = "0.14", default-features = false, features = ["process"] }
 ring = "0.17"
 rusqlite = { version = "0.44", features = ["bundled"] }

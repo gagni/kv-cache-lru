@@ -1,6 +1,7 @@
 //! The store over its three levels, with a clock, speeds and limits that the tests choose.
 
 mod blocks;
+mod buckets;
 mod common;
 
 use common::{Bench, MIB, SPACE, bytes, content, conversation, damage, tokens};
@@ -133,7 +134,7 @@ fn a_slower_place_is_not_used_when_reading_is_faster() {
 
 #[test]
 fn time_sends_the_unused_down_then_away() {
-    let bench = Bench::new("[disk]\nmin_free = \"0B\"\n[s3]\nbucket = \"b\"\nidle = \"10d\"");
+    let bench = Bench::new("[disk]\nmin_free = \"0B\"\n[s3]\nurl = \"s3:///b\"\nidle = \"10d\"");
     bench.keep(&conversation(0), Put::default());
     let places = || Level::ALL.map(|level| bench.level(level).entries);
     bench.tick();
@@ -171,7 +172,7 @@ fn what_is_used_every_day_is_deleted_at_its_maximum_age() {
 
 #[test]
 fn a_full_disk_sends_the_least_used_to_s3() {
-    let bench = Bench::new("[ram]\nmax = \"1MiB\"\n[disk]\nmax = \"3100KiB\"\nmin_free = \"0B\"\n[s3]\nbucket = \"b\"");
+    let bench = Bench::new("[ram]\nmax = \"1MiB\"\n[disk]\nmax = \"3100KiB\"\nmin_free = \"0B\"\n[s3]\nurl = \"s3:///b\"");
     for number in 0..8 {
         bench.advance(MINUTE);
         bench.keep(&conversation(number), Put::default());
@@ -187,7 +188,7 @@ fn a_full_disk_sends_the_least_used_to_s3() {
 #[test]
 fn a_guaranteed_context_outlives_any_pressure_until_its_time() {
     let bench = Bench::new(
-        "[ram]\nmax = \"2MiB\"\n[disk]\nmax = \"2100KiB\"\nmin_free = \"0B\"\n[s3]\nbucket = \"b\"\nmax = \"3100KiB\"",
+        "[ram]\nmax = \"2MiB\"\n[disk]\nmax = \"2100KiB\"\nmin_free = \"0B\"\n[s3]\nurl = \"s3:///b\"\nmax = \"3100KiB\"",
     );
     let kept = bench.keep(&conversation(0), Put { keep: Some(2 * HOUR), ..Put::default() });
     let pressure = |from: u64| {
@@ -265,7 +266,7 @@ fn a_conversation_replaces_its_earlier_states_and_no_one_elses() {
 
 #[test]
 fn a_restart_finds_the_contents_again_and_cleans_what_has_no_owner() {
-    let settings = "[ram]\nmax = \"8MiB\"\n[disk]\nmax = \"2100KiB\"\nmin_free = \"0B\"\n[s3]\nbucket = \"b\"";
+    let settings = "[ram]\nmax = \"8MiB\"\n[disk]\nmax = \"2100KiB\"\nmin_free = \"0B\"\n[s3]\nurl = \"s3:///b\"";
     let bench = Bench::new(settings);
     for number in 0..5 {
         bench.advance(MINUTE);
@@ -317,7 +318,7 @@ fn a_level_that_fails_is_left_alone_for_a_minute() {
 
 #[test]
 fn a_user_is_forgotten_everywhere() {
-    let bench = Bench::new("[ram]\nmax = \"2MiB\"\n[disk]\nmax = \"1100KiB\"\nmin_free = \"0B\"\n[s3]\nbucket = \"b\"");
+    let bench = Bench::new("[ram]\nmax = \"2MiB\"\n[disk]\nmax = \"1100KiB\"\nmin_free = \"0B\"\n[s3]\nurl = \"s3:///b\"");
     for number in 0..6 {
         let owner = if number % 2 == 0 { "one" } else { "two" };
         bench.keep(&conversation(number), Put { owner: owner.into(), keep: Some(HOUR), ..Put::default() });

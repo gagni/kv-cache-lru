@@ -17,10 +17,18 @@ printf '%s' "$last" > '${folder}/command'
 cat > '${folder}/input'
 `, { mode: 0o755 })
 
-const deploy = (...words) => spawnSync(process.execPath, [SCRIPT, ...words], {
-  encoding: 'utf8',
-  env: { ...process.env, PATH: `${folder}:${process.env.PATH}`, TAG: 'some-tag' },
-})
+// keeps what it is given as the daemon would find it
+writeFileSync(join(folder, 'docker'), `#!/bin/sh
+case "$1" in
+  create) while [ "$1" != --env-file ]; do shift; done; cp "$2" '${folder}/variables' ;;
+  cp) cp "$3" '${folder}/settings' ;;
+esac
+`, { mode: 0o755 })
+
+const own = Object.entries(process.env).filter(([name]) => !name.startsWith('KV_CACHE_LRU_'))
+const env = { ...Object.fromEntries(own), PATH: `${folder}:${process.env.PATH}`, TAG: 'some-tag' }
+const run = (variables, ...words) => spawnSync(process.execPath, [SCRIPT, ...words], { encoding: 'utf8', env: { ...env, ...variables } })
+const deploy = (...words) => run({}, ...words)
 
 beforeEach(() => rmSync(join(folder, 'command'), { force: true }))
 after(() => rmSync(folder, { recursive: true }))
@@ -36,6 +44,18 @@ test('start gives the settings to the daemon and waits for its answer', () => {
   assert.ok(places.every((place, at) => place > (places[at - 1] ?? -1)), command)
   assert.match(command, /-v kv-cache-lru-run:\/run\/kv-cache-lru -v kv-cache-lru-store:\/var\/lib\/kv-cache-lru/)
   assert.match(command, /-p 127\.0\.0\.1:8888:8888/)
+})
+
+test('the variables that are set here reach the daemon, and no command line shows them', () => {
+  const settings = join(folder, 'some.toml')
+  writeFileSync(settings, '[s3]\nmax = "1GiB"')
+  const url = 's3://KEY:SECRET@s3.example.com/?region=eu'
+  const started = run({ KV_CACHE_LRU_S3_URL: url, KV_CACHE_LRU_KEY: 'KEY OF MINE' }, 'host', 'start', settings)
+  assert.match(started.stdout, /^host: start .* with KV_CACHE_LRU_KEY, KV_CACHE_LRU_S3_URL\n$/)
+  assert.doesNotMatch(started.stdout + sent('command'), /SECRET|OF MINE/)
+  assert.equal(spawnSync('bash', ['-c', sent('command')], { input: sent('input'), env }).status, 0)
+  assert.equal(sent('settings'), '[s3]\nmax = "1GiB"')
+  assert.equal(sent('variables'), `KV_CACHE_LRU_KEY=KEY OF MINE\nKV_CACHE_LRU_S3_URL=${url}\n`)
 })
 
 test('the steps are shell a host can read', () => {

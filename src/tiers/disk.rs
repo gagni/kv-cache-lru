@@ -57,7 +57,7 @@ impl Disk {
 }
 
 impl Tier for Disk {
-    fn write(&self, id: Id, parts: &mut Parts) -> io::Result<()> {
+    fn write(&self, _: &str, id: Id, parts: &mut Parts) -> io::Result<()> {
         let partial = self.path(id).with_extension("partial");
         let written = self.write_file(&partial, parts).and_then(|()| fs::rename(&partial, self.path(id)));
         if written.is_err() {
@@ -66,7 +66,7 @@ impl Tier for Disk {
         written
     }
 
-    fn read<'a>(&self, id: Id, range: Range<u64>, buffer: &'a mut Vec<u8>) -> io::Result<&'a mut [u8]> {
+    fn read<'a>(&self, _: &str, id: Id, range: Range<u64>, buffer: &'a mut Vec<u8>) -> io::Result<&'a mut [u8]> {
         let read = match self.read_pages(id, &range, buffer, OFlags::DIRECT) {
             // some file systems only read through the page cache
             Err(error) if error.kind() == ErrorKind::InvalidInput => self.read_pages(id, &range, buffer, OFlags::empty()),
@@ -80,11 +80,11 @@ impl Tier for Disk {
         8
     }
 
-    fn delete(&self, id: Id) {
+    fn delete(&self, _: &str, id: Id) {
         let _ = fs::remove_file(self.path(id));
     }
 
-    fn list(&self) -> io::Result<Vec<Id>> {
+    fn list(&self, _: &str) -> io::Result<Vec<Id>> {
         let mut ids = Vec::new();
         for file in fs::read_dir(&self.dir)? {
             let file = file?;
@@ -116,15 +116,15 @@ mod tests {
     fn a_blob_is_read_listed_and_deleted_by_its_id() {
         let dir = tempfile::tempdir().unwrap();
         let disk = Disk::open(dir.path().join("blobs"), 0).unwrap();
-        write(&disk, 1, &[&[0; 10], &[1; 10]], false).unwrap();
-        write(&disk, 255, &[b"other"], false).unwrap();
-        assert_eq!(read(&disk, 1, 8..12).unwrap(), [0, 0, 1, 1]);
-        let mut ids = disk.list().unwrap();
+        write(&disk, "", 1, &[&[0; 10], &[1; 10]], false).unwrap();
+        write(&disk, "", 255, &[b"other"], false).unwrap();
+        assert_eq!(read(&disk, "", 1, 8..12).unwrap(), [0, 0, 1, 1]);
+        let mut ids = disk.list("").unwrap();
         ids.sort();
         assert_eq!(ids, [1, 255]);
-        disk.delete(1);
-        assert_eq!(disk.list().unwrap(), [255]);
-        assert_eq!(read(&disk, 1, 0..1).unwrap_err().kind(), ErrorKind::NotFound);
+        disk.delete("", 1);
+        assert_eq!(disk.list("").unwrap(), [255]);
+        assert_eq!(read(&disk, "", 1, 0..1).unwrap_err().kind(), ErrorKind::NotFound);
     }
 
     #[test]
@@ -132,16 +132,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let disk = Disk::open(dir.path().into(), 0).unwrap();
         let content = noise(1, 3 * PAGE + 100);
-        write(&disk, 1, &[&content], false).unwrap();
+        write(&disk, "", 1, &[&content], false).unwrap();
         let end = content.len() as u64;
         let mut buffer = Vec::new();
         for range in [0..end, 0..1, 4_095..4_097, 4_096..8_192, 5_000..end, end - 1..end] {
             let expected = &content[range.start as usize..range.end as usize];
-            assert_eq!(disk.read(1, range.clone(), &mut buffer).unwrap(), expected);
+            assert_eq!(disk.read("", 1, range.clone(), &mut buffer).unwrap(), expected);
             let cached = disk.read_pages(1, &range, &mut buffer, OFlags::empty()).unwrap();
             assert_eq!(&buffer[cached], expected);
         }
-        let past = disk.read(1, 10..end + 1, &mut buffer);
+        let past = disk.read("", 1, 10..end + 1, &mut buffer);
         assert_eq!(past.unwrap_err().kind(), ErrorKind::UnexpectedEof);
     }
 
@@ -149,11 +149,11 @@ mod tests {
     fn a_write_that_fails_or_was_interrupted_leaves_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let disk = Disk::open(dir.path().into(), 0).unwrap();
-        assert!(write(&disk, 1, &[&[0; 10]], true).is_err());
+        assert!(write(&disk, "", 1, &[&[0; 10]], true).is_err());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
         fs::write(dir.path().join("0000000000000002.partial"), b"cut").unwrap();
         fs::write(dir.path().join("readme"), b"not ours").unwrap();
-        assert!(disk.list().unwrap().is_empty());
+        assert!(disk.list("").unwrap().is_empty());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 

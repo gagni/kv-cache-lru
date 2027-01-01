@@ -1,13 +1,19 @@
-//! The settings file (TOML). `kv-cache-lru.example.toml` shows every setting with its default.
+//! The settings file (TOML). `kv-cache-lru.example.toml` shows every setting with its default. The environment can give
+//! the address of S3, which holds a secret, in its place.
 
 use crate::blocks::cut;
 use crate::blocks::press::Compression;
 use crate::policy::{LEVELS, Policy};
+use crate::tiers::s3::address::Address;
 use crate::units::{Size, Span};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
 const DAY: u64 = 86_400_000;
+
+/// The address of S3, in place of `s3.url`, and the bucket of every model, when the address names none.
+const S3_URL: &str = "KV_CACHE_LRU_S3_URL";
+const S3_BUCKET: &str = "KV_CACHE_LRU_S3_BUCKET";
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -61,12 +67,8 @@ pub struct Disk {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct S3 {
-    pub bucket: String,
-    /// Folder of this daemon in the bucket: what it does not know there is deleted at the start.
-    pub prefix: String,
-    /// Address of the service, empty for AWS.
-    pub endpoint: String,
-    pub region: String,
+    /// `s3://KEY:SECRET@SERVICE/BUCKET/FOLDER`. Without a bucket, each model has its own.
+    pub url: Address,
     pub max: Size,
     pub idle: Span,
     pub min_tokens: u64,
@@ -132,10 +134,7 @@ impl Default for Disk {
 impl Default for S3 {
     fn default() -> Self {
         S3 {
-            bucket: String::new(),
-            prefix: "kv-cache-lru".into(),
-            endpoint: String::new(),
-            region: "us-east-1".into(),
+            url: Address::default(),
             max: Size(200 << 30),
             idle: Span(30 * DAY),
             min_tokens: 1024,
@@ -154,15 +153,45 @@ impl Default for Guarantee {
 }
 
 impl Config {
+    /// The settings of a file and of the environment.
     pub fn read(path: &Path) -> Result<Config, String> {
         let text = std::fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
-        Config::parse(&text).map_err(|error| format!("{}: {error}", path.display()))
+        Config::gather(&text, |name| std::env::var(name).ok()).map_err(|error| format!("{}: {error}", path.display()))
     }
 
+    /// The settings of a file alone.
     pub fn parse(text: &str) -> Result<Config, String> {
-        let config: Config = toml::from_str(text).map_err(|error| error.to_string())?;
+        Config::gather(text, |_| None)
+    }
+
+    fn gather(text: &str, variable: impl Fn(&str) -> Option<String>) -> Result<Config, String> {
+        // not the error as it shows itself, which quotes the line: it can hold a secret
+        let refused = |error: toml::de::Error| {
+            let line = error.span().and_then(|span| text.get(..span.start)).map_or(1, |before| before.split('\n').count());
+            format!("line {line}: {}", error.message())
+        };
+        let mut config: Config = toml::from_str(text).map_err(refused)?;
+        let given = |name| variable(name).filter(|value| !value.trim().is_empty());
+        if let Some(url) = given(S3_URL) {
+            config.s3.get_or_insert_default().url = url.try_into().map_err(|error| format!("{S3_URL}: {error}"))?;
+        }
+        if let Some(bucket) = given(S3_BUCKET) {
+            config.name_bucket(bucket.trim()).map_err(|error| format!("{S3_BUCKET}: {error}"))?;
+        }
         config.check()?;
         Ok(config)
+    }
+
+    fn name_bucket(&mut self, bucket: &str) -> Result<(), String> {
+        let address = &mut self.s3.as_mut().ok_or("the address of S3 is not given")?.url;
+        if bucket.contains('/') {
+            return Err("the name of a bucket has no /".into());
+        }
+        if !address.bucket.is_empty() && address.bucket != bucket {
+            return Err(format!("the address of S3 already names a bucket, {}", address.bucket));
+        }
+        address.bucket = bucket.into();
+        Ok(())
     }
 
     fn check(&self) -> Result<(), String> {
@@ -179,8 +208,8 @@ impl Config {
         if self.guarantee.longest.0 > self.max_age.0 || self.guarantee.default.0 > self.guarantee.longest.0 {
             return Err("guarantee.default <= guarantee.longest <= max_age is expected".into());
         }
-        if self.s3.as_ref().is_some_and(|s3| s3.bucket.is_empty() || s3.prefix.trim_matches('/').is_empty()) {
-            return Err("s3.bucket and s3.prefix must be given".into());
+        if self.s3.as_ref().is_some_and(|s3| s3.url == Address::default()) {
+            return Err(format!("s3.url or {S3_URL} must give the address of S3, s3://KEY:SECRET@SERVICE/"));
         }
         Ok(())
     }
@@ -224,7 +253,7 @@ mod tests {
     #[test]
     fn the_example_shows_the_defaults() {
         let example = Config::parse(include_str!("../kv-cache-lru.example.toml")).unwrap();
-        let sections = "[disk]\n[s3]\nbucket = \"my-bucket\"";
+        let sections = "[disk]\n[s3]\nurl = \"s3://KEY:SECRET@s3.example.com/?region=eu\"";
         assert_eq!(format!("{example:?}"), format!("{:?}", Config::parse(sections).unwrap()));
     }
 
@@ -238,7 +267,7 @@ mod tests {
     #[test]
     fn a_level_compresses_as_all_do_unless_it_says_otherwise() {
         let text = "compression = \"zstd\"\ncompress_from = \"1MiB\"
-            [ram]\ncompression = \"none\"\n[disk]\n[s3]\nbucket = \"b\"\ncompression = \"zstd:9\"\ncompress_from = \"0B\"";
+            [ram]\ncompression = \"none\"\n[disk]\n[s3]\nurl = \"s3:///b\"\ncompression = \"zstd:9\"\ncompress_from = \"0B\"";
         let levels = Config::parse(text).unwrap().policies().map(|level| (level.compression, level.compress_from));
         assert_eq!(levels, [(Compression::None, 1 << 20), (Compression::Zstd(1), 1 << 20), (Compression::Zstd(9), 0)]);
     }
@@ -254,9 +283,37 @@ mod tests {
             "max_age = \"1d\"",
             "[guarantee]\ndefault = \"8d\"",
             "[s3]\nmax = \"1GiB\"",
-            "[s3]\nbucket = \"b\"\nprefix = \"/\"",
+            "[s3]\nbucket = \"b\"",
         ] {
             assert!(Config::parse(text).is_err(), "{text}");
+        }
+    }
+
+    /// The address that the daemon gets from a file and from these variables.
+    fn address(text: &str, url: &str, bucket: &str) -> Result<Address, String> {
+        let given = |name: &str| Some(if name == S3_URL { url } else { bucket }.to_string());
+        Config::gather(text, given).map(|config| config.s3.map(|s3| s3.url).unwrap_or_default())
+    }
+
+    #[test]
+    fn the_environment_gives_the_address_of_s3_or_the_name_of_its_bucket() {
+        let file = "[s3]\nmax = \"1GiB\"\nurl = \"s3://KEY:SECRET@file\"";
+        assert_eq!(address("", "", ""), Ok(Address::default()), "no S3");
+        assert_eq!(address("", "s3://KEY:SECRET@other/b", "").unwrap().service(), "https://other");
+        assert_eq!(address(file, "s3://KEY:SECRET@other", "").unwrap().service(), "https://other");
+        let named = address(file, "", "models").unwrap();
+        assert_eq!((&*named.service(), &*named.bucket), ("https://file", "models"));
+        assert_eq!(address("", "s3://KEY:SECRET@other/models/here", "models").unwrap().folder, "here");
+        for (url, bucket) in [("", "models"), ("s3://KEY:SECRET@other/b", "models"), ("s3://other", "a/b"), ("other", "")] {
+            assert!(address("", url, bucket).unwrap_err().contains("KV_CACHE_LRU_S3_"), "{url} {bucket}");
+        }
+    }
+
+    #[test]
+    fn an_error_tells_the_line_without_the_secret_in_it() {
+        for line in ["url = \"s3://KEY:SECRET@host", "url = \"s3://KEY:SECRET@host?ssl=no\"", "link = \"s3://KEY:SECRET@host\""] {
+            let error = Config::parse(&format!("block = \"16KiB\"\n[s3]\n{line}\n")).unwrap_err();
+            assert!(error.starts_with("line 3: ") && !error.contains("SECRET"), "{error}");
         }
     }
 }

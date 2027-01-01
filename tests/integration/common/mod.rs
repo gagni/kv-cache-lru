@@ -1,26 +1,30 @@
-//! A store in a folder of its own, with a bucket in memory and a clock that moves when it is told to.
+//! A store in a folder of its own, with buckets in memory and a clock that moves when it is told to.
 
 use kv_cache_lru::config::Config;
+use kv_cache_lru::meta::Meta;
 use kv_cache_lru::policy::Level;
 use kv_cache_lru::speed::Speed;
 use kv_cache_lru::store::{Ask, Content, Found, LevelStats, Put, Refusal, Store, Tiers};
 use kv_cache_lru::tiers::disk::Disk;
-use kv_cache_lru::tiers::s3::S3;
+use kv_cache_lru::tiers::s3::{Buckets, S3};
 use kv_cache_lru::tiers::seal::Seal;
 use kv_cache_lru::tiers::{Id, Parts, Tier};
+use object_store::ObjectStore;
 use object_store::memory::InMemory;
-use std::io;
+use std::collections::BTreeMap;
+use std::io::{self, ErrorKind};
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
 
 /// Size of a content, unless a test makes its own. Encrypted, its blocks take a little more.
 pub const MIB: u64 = 1 << 20;
 pub const SPACE: &str = "model/build";
+const FOLDER: &str = "kept";
 const KEY: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
 const WAIT: Duration = Duration::from_secs(20);
 
@@ -28,9 +32,28 @@ pub struct Bench {
     pub store: Arc<Store>,
     pub dir: TempDir,
     pub disk: Arc<Faults>,
+    pub cloud: Cloud,
     settings: String,
-    bucket: Arc<InMemory>,
     clock: Arc<AtomicU64>,
+}
+
+/// Buckets in memory, by name. That of the model `taken` belongs to someone else.
+#[derive(Clone, Default)]
+pub struct Cloud(pub Arc<Mutex<BTreeMap<String, Arc<InMemory>>>>);
+
+impl Buckets for Cloud {
+    fn objects(&self, bucket: &str) -> io::Result<Arc<dyn ObjectStore>> {
+        let objects = self.0.lock().unwrap().get(bucket).cloned();
+        objects.map(|objects| objects as Arc<dyn ObjectStore>).ok_or_else(|| ErrorKind::NotFound.into())
+    }
+
+    async fn create(&self, bucket: &str) -> io::Result<()> {
+        if bucket == "taken" {
+            return Err(io::Error::other("it belongs to someone else"));
+        }
+        self.0.lock().unwrap().entry(bucket.into()).or_default();
+        Ok(())
+    }
 }
 
 /// What goes wrong on the disk, while it is set.
@@ -83,18 +106,18 @@ pub fn damage(path: &Path, at: u64) {
 impl Bench {
     pub fn new(settings: &str) -> Bench {
         let clock = Arc::new(AtomicU64::new(1_800_000_000_000));
-        let (dir, bucket, disk) = (tempfile::tempdir().unwrap(), Arc::new(InMemory::new()), Arc::default());
-        let store = open(settings, &dir, &bucket, &clock, &disk);
-        Bench { store, dir, disk, settings: settings.into(), bucket, clock }
+        let (dir, cloud, disk) = (tempfile::tempdir().unwrap(), Cloud::default(), Arc::default());
+        let store = open(settings, &dir, &cloud, &clock, &disk);
+        Bench { store, dir, disk, cloud, settings: settings.into(), clock }
     }
 
-    /// Stops the store, does `meanwhile`, and opens another one over the same folder and bucket.
+    /// Stops the store, does `meanwhile`, and opens another one over the same folder and buckets.
     pub fn restart(self, meanwhile: impl FnOnce()) -> Bench {
         self.store.close(WAIT);
-        let Bench { store, dir, disk, settings, bucket, clock } = self;
+        let Bench { store, dir, disk, cloud, settings, clock } = self;
         drop(store);
         meanwhile();
-        Bench { store: open(&settings, &dir, &bucket, &clock, &disk), dir, disk, settings, bucket, clock }
+        Bench { store: open(&settings, &dir, &cloud, &clock, &disk), dir, disk, cloud, settings, clock }
     }
 
     pub fn advance(&self, milliseconds: u64) {
@@ -117,7 +140,9 @@ impl Bench {
     }
 
     pub fn try_keep_content(&self, tokens: &[u32], content: &[u8], mut put: Put) -> Result<(Id, u64), Refusal> {
-        put.space = SPACE.into();
+        if put.space.is_empty() {
+            put.space = SPACE.into();
+        }
         if put.read_seconds == 0.0 {
             put.read_seconds = 10.0;
         }
@@ -136,7 +161,11 @@ impl Bench {
     }
 
     pub fn find(&self, prompt: &[u32], floor: u64) -> Option<Found> {
-        let ask = Ask { space: SPACE.into(), floor, limit: u64::MAX, tokens_per_second: 200.0, keep: None };
+        self.find_in(SPACE, prompt, floor)
+    }
+
+    pub fn find_in(&self, space: &str, prompt: &[u32], floor: u64) -> Option<Found> {
+        let ask = Ask { space: space.into(), floor, limit: u64::MAX, tokens_per_second: 200.0, keep: None };
         self.store.find(&ask, &bytes(prompt))
     }
 
@@ -180,6 +209,15 @@ impl Bench {
         self.store.stats().levels[level as usize].clone()
     }
 
+    /// The buckets, with the number of objects in each.
+    pub fn buckets(&self) -> Vec<(String, usize)> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let count = |objects: &InMemory| {
+            runtime.block_on(objects.list_with_delimiter(Some(&FOLDER.into()))).unwrap().objects.len()
+        };
+        self.cloud.0.lock().unwrap().iter().map(|(name, objects)| (name.clone(), count(objects))).collect()
+    }
+
     /// The files of the disk, with their sizes.
     pub fn packs(&self) -> Vec<(PathBuf, u64)> {
         let files = std::fs::read_dir(self.dir.path().join("contents")).unwrap().map(Result::unwrap);
@@ -192,27 +230,28 @@ impl Bench {
 struct Breakable(Disk, Arc<Faults>);
 
 impl Tier for Breakable {
-    fn write(&self, id: Id, parts: &mut Parts) -> io::Result<()> {
-        if self.1.writes_fail.load(Ordering::Relaxed) { Err(io::Error::other("out of order")) } else { self.0.write(id, parts) }
+    fn write(&self, bucket: &str, id: Id, parts: &mut Parts) -> io::Result<()> {
+        let fails = self.1.writes_fail.load(Ordering::Relaxed);
+        if fails { Err(io::Error::other("out of order")) } else { self.0.write(bucket, id, parts) }
     }
 
-    fn read<'a>(&self, id: Id, range: Range<u64>, buffer: &'a mut Vec<u8>) -> io::Result<&'a mut [u8]> {
+    fn read<'a>(&self, bucket: &str, id: Id, range: Range<u64>, buffer: &'a mut Vec<u8>) -> io::Result<&'a mut [u8]> {
         while self.1.reads_wait.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(1));
         }
-        self.0.read(id, range, buffer)
+        self.0.read(bucket, id, range, buffer)
     }
 
     fn lanes(&self) -> usize {
         self.0.lanes()
     }
 
-    fn delete(&self, id: Id) {
-        self.0.delete(id);
+    fn delete(&self, bucket: &str, id: Id) {
+        self.0.delete(bucket, id);
     }
 
-    fn list(&self) -> io::Result<Vec<Id>> {
-        self.0.list()
+    fn list(&self, bucket: &str) -> io::Result<Vec<Id>> {
+        self.0.list(bucket)
     }
 
     fn spare(&self) -> u64 {
@@ -223,7 +262,7 @@ impl Tier for Breakable {
 fn open(
     settings: &str,
     dir: &TempDir,
-    bucket: &Arc<InMemory>,
+    cloud: &Cloud,
     clock: &Arc<AtomicU64>,
     faults: &Arc<Faults>,
 ) -> Arc<Store> {
@@ -235,10 +274,12 @@ fn open(
         tiers.disk = Some((Box::new(Breakable(tier, faults.clone())), Speed { latency: 0.001, bytes_per_second: 1e9 }));
     }
     if let Some(s3) = &config.s3 {
-        let tier = S3::over(bucket.clone(), &s3.prefix).unwrap();
-        tiers.s3 = Some((Box::new(tier), Speed { latency: 0.05, bytes_per_second: 2e8 }));
+        let named = Some(&*s3.url.bucket).filter(|bucket| !bucket.is_empty());
+        // as at a real start, where the buckets that have no name yet cannot be measured
+        let speed = if named.is_some() { Speed { latency: 0.05, bytes_per_second: 2e8 } } else { Speed::UNKNOWN };
+        tiers.s3 = Some((Box::new(S3::over(cloud.clone(), named, FOLDER).unwrap()), speed));
     }
     let clock = clock.clone();
     let now = Arc::new(move || clock.load(Ordering::Relaxed));
-    Store::open(config, tiers, Seal::new(Some(KEY)).unwrap(), now).unwrap()
+    Store::open(config, Meta::open(dir.path()).unwrap(), tiers, Seal::new(Some(KEY)).unwrap(), now).unwrap()
 }

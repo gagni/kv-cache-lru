@@ -23,13 +23,11 @@ min_tokens = 1024                  # shorter contexts are not kept on disk
 min_gain = 2.0                     # kept only when coming back is this many times faster than reading again
 min_free = "20GiB"                 # free space always left to the rest of the machine
 
-# Without this section, nothing is sent to S3. Access: AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.
+# Without this section and without KV_CACHE_LRU_S3_URL, which wins over `url`, nothing is sent to S3.
 # Encryption: KV_CACHE_LRU_KEY, 64 hexadecimal digits; it then covers the disk too.
 [s3]
-bucket = "my-bucket"
-prefix = "kv-cache-lru"            # one folder for each daemon: what a daemon does not know in its folder is deleted
-endpoint = ""                      # "" for AWS
-region = "us-east-1"
+# s3://KEY:SECRET@SERVICE/BUCKET/FOLDER: without a bucket, each model has its own. See "S3" in the README.
+url = "s3://KEY:SECRET@s3.example.com/?region=eu"
 max = "200GiB"
 idle = "30d"
 min_tokens = 1024

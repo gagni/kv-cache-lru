@@ -87,7 +87,8 @@ impl Store {
     pub(super) fn take_content(&self, state: &mut State, blocks: &[BlockId], memory: Arc<Memory>) -> Option<Id> {
         let (id, whole) = (ram::random_id(), matches!(*memory, Memory::Whole(..)));
         let blocks = state.table.names(blocks).map(|name| (name.block, name.length)).collect();
-        let older = state.table.add_pack(Level::Ram, (self.clock)(), NewPack { id, blocks, memory: Some(memory) });
+        let pack = NewPack { id, blocks, memory: Some(memory), ..NewPack::default() };
+        let older = state.table.add_pack(Level::Ram, (self.clock)(), pack);
         if whole {
             state.table.give_whole(id);
         }

@@ -141,7 +141,7 @@ impl Table {
     /// The reads that bring the blocks from a level.
     pub fn runs(&self, level: Level, ids: &[BlockId]) -> Vec<Run> {
         let places = ids.iter().filter_map(|id| Some((self.name(*id), self.blocks[*id as usize].places[level as usize]?)));
-        Run::gather(level, places.collect())
+        Run::gather(level, places.collect(), |pack| self.bucket(pack).into())
     }
 
     /// Each of these blocks once: from RAM those that are there, from the packs of a level the others.
@@ -192,7 +192,7 @@ pub mod tests {
     fn held(table: &Table, id: Id, blocks: &[BlockId]) -> NewPack {
         let blocks: Vec<_> = blocks.iter().map(|block| (*block, table.name(*block).length)).collect();
         let memory = Memory::Blocks(vec![0; blocks.iter().map(|(_, bytes)| *bytes as usize).sum()]);
-        NewPack { id, blocks, memory: Some(Arc::new(memory)) }
+        NewPack { id, blocks, memory: Some(Arc::new(memory)), ..NewPack::default() }
     }
 
     #[test]

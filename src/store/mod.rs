@@ -51,8 +51,6 @@ pub struct Store {
     /// The cleaner runs as long as this sender is there.
     cleaner: Mutex<Option<Sender<()>>>,
     pub metrics: Metrics,
-    /// Held as long as the store is: two daemons over one folder would delete each other's contents.
-    _lock: File,
 }
 
 struct State {

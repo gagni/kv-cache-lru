@@ -22,9 +22,9 @@ use std::time::Instant;
 const GATHERED: usize = 4;
 
 impl Store {
-    /// Writes blocks as a new pack of a level outside RAM, compressed as it asks (`None`: as they are kept where they
-    /// come from).
-    pub(super) fn write_pack(&self, to: Level, how: Option<Compression>, batches: &[Batch]) -> io::Result<NewPack> {
+    /// Writes blocks as a new pack in a bucket of a level outside RAM, compressed as it asks (`None`: as they are kept
+    /// where they come from).
+    pub(super) fn write_pack(&self, to: Level, bucket: &str, how: Option<Compression>, batches: &[Batch]) -> io::Result<NewPack> {
         let absent = || io::Error::other("a level that is not used");
         let (tier, id) = (self.tier(to).ok_or_else(absent)?, ram::random_id());
         let close = |own: &mut Scratch, number: usize, pack: &mut Vec<u8>| {
@@ -49,7 +49,8 @@ impl Store {
             }
             Ok(blocks)
         };
-        Ok(NewPack { id, blocks: transfer::write(tier, id, batches.len(), close)?, memory: None })
+        let blocks = transfer::write(tier, bucket, id, batches.len(), close)?;
+        Ok(NewPack { id, bucket: bucket.into(), blocks, memory: None })
     }
 
     /// Blocks of RAM out of the packs that hold them, in new ones: compressed, or as they are (`None`).
@@ -64,7 +65,7 @@ impl Store {
                 (name.block, kept.len() as u32)
             };
             let blocks = held().map(close).collect();
-            Ok(NewPack { id: ram::random_id(), blocks, memory: Some(Arc::new(Memory::blocks(memory))) })
+            Ok(NewPack { id: ram::random_id(), blocks, memory: Some(Arc::new(Memory::blocks(memory))), ..NewPack::default() })
         })
     }
 
@@ -77,7 +78,7 @@ impl Store {
                 (name.digest, name.length, *bytes)
             };
             let blocks = pack.blocks.iter().map(row).collect();
-            noted(state.meta.save_pack(&Pack { id: pack.id, level, written, blocks }));
+            noted(state.meta.save_pack(&Pack { id: pack.id, level, bucket: pack.bucket.clone(), written, blocks }));
         }
         let older = state.table.add_pack(level, written, pack);
         self.sweep(state, &older);
@@ -91,11 +92,11 @@ impl Store {
         for id in ids {
             match state.table.fate(*id, oldest) {
                 Fate::Delete(level) => {
-                    memory.extend(state.table.remove_pack(*id));
                     if let Some(tier) = self.tier(level) {
                         noted(state.meta.delete_pack(*id));
-                        tier.delete(*id);
+                        tier.delete(state.table.bucket(*id), *id);
                     }
+                    memory.extend(state.table.remove_pack(*id));
                 }
                 Fate::Rewrite(level) if state.closed_until[level as usize] <= now => self.queue_rewrite(state, *id, level),
                 _ => {}
@@ -118,11 +119,12 @@ impl Store {
         if !batches.is_empty() {
             // in the file of a content, nothing is compressed yet
             let how = state.table.file_bytes(id).map(|bytes| self.policies[0].compression(bytes));
+            let bucket = state.table.bucket(id).to_string();
             drop(state);
             let started = Instant::now();
             let written = match level {
                 Level::Ram => self.gather(how, &batches),
-                _ => self.write_pack(level, None, &batches).map(|pack| vec![pack]),
+                _ => self.write_pack(level, &bucket, None, &batches).map(|pack| vec![pack]),
             };
             state = self.lock();
             match written {

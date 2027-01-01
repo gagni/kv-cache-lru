@@ -44,13 +44,14 @@ pub struct Place {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Run {
     pub level: Level,
+    pub bucket: String,
     pub pack: Id,
     pub blocks: Vec<(Name, Place)>,
 }
 
 impl Run {
-    /// The reads that bring these blocks from a level.
-    pub fn gather(level: Level, mut blocks: Vec<(Name, Place)>) -> Vec<Run> {
+    /// The reads that bring these blocks from a level. `bucket`: that of a pack.
+    pub fn gather(level: Level, mut blocks: Vec<(Name, Place)>, bucket: impl Fn(Id) -> String) -> Vec<Run> {
         blocks.sort_unstable_by_key(|(_, place)| *place);
         let mut runs: Vec<Run> = Vec::new();
         for (name, place) in blocks {
@@ -61,7 +62,7 @@ impl Run {
             };
             match runs.last_mut().filter(near) {
                 Some(run) => run.blocks.push((name, place)),
-                None => runs.push(Run { level, pack: place.pack, blocks: vec![(name, place)] }),
+                None => runs.push(Run { level, bucket: bucket(place.pack), pack: place.pack, blocks: vec![(name, place)] }),
             }
         }
         runs
@@ -109,11 +110,12 @@ mod tests {
     fn neighbours_come_with_one_read() {
         let block = |pack, at, bytes| (Name { block: 0, digest: [0; 16], length: bytes }, Place { pack, at, bytes });
         let far = 200 + GAP + 1;
-        let runs = Run::gather(Level::Disk, vec![block(2, 0, 10), block(1, 100, 100), block(1, far, 5), block(1, 0, 90)]);
-        let ranges: Vec<_> = runs.iter().map(|run| (run.pack, run.range(), run.blocks.len())).collect();
-        assert_eq!(ranges, [(1, 0..200, 2), (1, far..far + 5, 1), (2, 0..10, 1)]);
+        let blocks = vec![block(2, 0, 10), block(1, 100, 100), block(1, far, 5), block(1, 0, 90)];
+        let runs = Run::gather(Level::S3, blocks, |pack| format!("bucket {pack}"));
+        let ranges: Vec<_> = runs.iter().map(|run| (&*run.bucket, run.pack, run.range(), run.blocks.len())).collect();
+        assert_eq!(ranges, [("bucket 1", 1, 0..200, 2), ("bucket 1", 1, far..far + 5, 1), ("bucket 2", 2, 0..10, 1)]);
         let long: Vec<_> = (0..200).map(|number| block(1, number * 40_000, 40_000)).collect();
-        let runs = Run::gather(Level::Disk, long);
+        let runs = Run::gather(Level::Disk, long, |_| String::new());
         assert_eq!(runs.len(), 2);
         assert!(runs.iter().all(|run| run.range().end - run.range().start <= READ));
     }

@@ -5,8 +5,8 @@ What an engine, an operator and a maintainer can rely on. Presentation and measu
 ## Public API
 
 Three surfaces are public: the socket's messages, the C++ client (`clients/cpp/kv_cache_lru.hpp`), and the settings with the command
-line (`kv-cache-lru.example.toml` lists every setting with its default). The Rust modules, the files under `dir` and the objects on
-S3 are internal.
+line (`kv-cache-lru.example.toml` lists every setting with its default, the README the variables of the environment). The Rust modules,
+the files under `dir` and the objects on S3 are internal.
 
 ### Messages
 
@@ -26,7 +26,8 @@ are unsigned 32-bit little-endian integers. Durations are in seconds, `guarantee
 A refusal answers `refused`: `too short`, `too large`, `no room` or `invalid request`.
 
 - **`space`** names who can read a content: put the model, the build and every setting that changes the bytes in it. Nothing is ever
-  found across two spaces. The daemon never looks inside a content.
+  found across two spaces. The daemon never looks inside a content. Start with the name of the model and a `/`: on S3, what comes before
+  the first `/` names the bucket.
 - **`points`** are the positions the engine can start again from besides the end. `find` answers the furthest one where the prompt
   still has the same tokens, past `floor` (what the engine has already) and up to `limit`.
 - **`turn`** is the point that tells a conversation: a later context of the same owner with the same tokens up to there replaces this
@@ -49,16 +50,13 @@ A refusal answers `refused`: `too short`, `too large`, `no room` or `invalid req
 
 ## Operating it
 
-- One daemon for each `dir`: a second one refuses to start. Several daemons can share a bucket, each with its own `s3.prefix`: **a daemon
-  deletes the objects under its prefix that it does not know** when it starts.
+- One daemon for each `dir`: a second one refuses to start.
 - The socket has no password: whoever can open it can read every context. Keep its folder to the engines. `/metrics` names no user.
 - Blocks are written in packs, one for each write. A pack is written again once an eighth of it is unused or at `max_age`, and deleted
   when nothing in it is used: a level holds it twice meanwhile, so leave the largest content free beyond `max`.
 - Besides `ram.max`, the daemon takes about 1 % of the size of the three levels for its table (170 bytes for each block; `block = "64KiB"`
   divides that by four, and shares a little less), and the size of the contents that RAM gathered while engines read them.
 - Changing `block` only applies to new contents; `compression` and `compress_from` to what is written from then on.
-- Give the bucket a lifecycle rule that deletes objects a day after `max_age` and aborts incomplete uploads after a day: it covers a
-  daemon that never comes back.
 - `forget` deletes the entries of a user at once, and what was theirs alone in the packs within seconds (by `max_age` at the latest if the
   daemon stops before it is done).
 - Losing `KV_CACHE_LRU_KEY`, or changing it, loses the contents on disk and on S3: they are read again by the engines. Change it before
@@ -69,6 +67,23 @@ A refusal answers `refused`: `too short`, `too large`, `no room` or `invalid req
 - Guaranteed contexts count whole against `guarantee.share`, whatever they have in common.
 - A guarantee holds against room, idle time and restarts, not against `max_age`, a lost disk, a `forget`, or a daemon killed before it
   wrote (a guaranteed context is written at once; the others after `write_after`).
+
+### S3
+
+- **Folders.** Each daemon writes in a folder of its own in the buckets, `kv-cache-lru/<number>`, whose number is in its `dir`, or in the
+  one that its address names. **When it starts, a daemon deletes the packs of its folder that it does not know**: never give the
+  same folder to two daemons, nor start one on a copy of another one's `dir`.
+- **Names.** The bucket of a model takes its name in lower case, with `-` in place of what is neither a letter nor a digit, and 63
+  characters at most; `kv-cache-lru-` comes before a name of less than three.
+- **Whose bucket.** A bucket that you name is used as it is, whoever made it. One that the daemon names has to belong to the account of
+  the key: at most services the names are common to all customers, and anyone could be waiting behind the name of a model. Otherwise it is
+  refused, the log says why, and S3 is left alone for a minute at a time, for every model. Name a bucket then.
+- **Rights of the key.** List, read, write and delete objects. Make buckets, unless the one that you name exists. List the buckets, at
+  the services that answer `BucketAlreadyExists` for those of the account too.
+- **Lifecycle.** Give each bucket, those that the daemon makes too, a rule that deletes objects a day after `max_age` and aborts incomplete
+  uploads after a day: it covers a daemon that never comes back, and the changes below.
+- **Changing the address.** With another bucket, what was sent before is still read where it is. With another service or another folder it
+  is lost (the engines read it again), and its objects stay until the rule deletes them.
 
 ## Versions
 

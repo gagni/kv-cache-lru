@@ -12,8 +12,11 @@ use std::sync::Arc;
 const WASTE: u64 = 8;
 
 /// A pack that was just made.
+#[derive(Default)]
 pub struct NewPack {
     pub id: Id,
+    /// Where it is on S3, empty at the other levels.
+    pub bucket: String,
     /// In order, with the bytes that each one takes.
     pub blocks: Vec<(BlockId, u32)>,
     /// What holds them in RAM.
@@ -22,6 +25,7 @@ pub struct NewPack {
 
 pub(super) struct Pack {
     pub level: Level,
+    bucket: String,
     blocks: Vec<BlockId>,
     pub bytes: u64,
     /// Bytes of the blocks that nobody holds at this level any more, or that another pack has since.
@@ -51,12 +55,12 @@ pub enum Fate {
 impl Table {
     /// From now on its blocks are here. Returns the packs that had some of them, where these are dead.
     pub fn add_pack(&mut self, level: Level, written: u64, new: NewPack) -> Vec<Id> {
-        let NewPack { id, blocks, memory } = new;
+        let NewPack { id, bucket, blocks, memory } = new;
         let bytes = blocks.iter().map(|(_, bytes)| u64::from(*bytes)).sum();
         self.bytes[level as usize] += bytes;
         let ids = blocks.iter().map(|(block, _)| *block).collect();
         let (dead, readers, moving, due, whole) = (0, 0, false, false, false);
-        self.packs.insert(id, Pack { level, blocks: ids, bytes, dead, written, readers, moving, due, whole, memory });
+        self.packs.insert(id, Pack { level, bucket, blocks: ids, bytes, dead, written, readers, moving, due, whole, memory });
         let (mut end, mut older) = (0, Vec::new());
         for (block, bytes) in blocks {
             let place = Place { pack: id, at: end, bytes };
@@ -77,6 +81,10 @@ impl Table {
         let pack = self.packs.remove(&id)?;
         self.bytes[pack.level as usize] -= pack.bytes;
         pack.memory
+    }
+
+    pub fn bucket(&self, id: Id) -> &str {
+        self.packs.get(&id).map_or("", |pack| &pack.bucket)
     }
 
     /// The file that gives a content whole, from now on and until `let_go`.
@@ -199,7 +207,7 @@ pub mod tests {
 
     /// A pack of blocks that take these bytes, outside RAM.
     pub fn pack(id: Id, blocks: &[BlockId], bytes: u32) -> NewPack {
-        NewPack { id, blocks: blocks.iter().map(|block| (*block, bytes)).collect(), memory: None }
+        NewPack { id, blocks: blocks.iter().map(|block| (*block, bytes)).collect(), ..NewPack::default() }
     }
 
     /// A table with one pack of ten blocks of 100 bytes on disk.
@@ -271,7 +279,8 @@ pub mod tests {
         let (one, other) = (table.enter(digest::of(b"one"), 100), table.enter(digest::of(b"other"), 100));
         table.hold(Level::Ram, &[one, other, one]);
         let blocks = [one, other, one].map(|block| (block, 100)).to_vec();
-        assert_eq!(table.add_pack(Level::Ram, 1, NewPack { id: 1, blocks, memory: Some(memory) }), [1], "a block twice");
+        let content = NewPack { id: 1, blocks, memory: Some(memory), ..NewPack::default() };
+        assert_eq!(table.add_pack(Level::Ram, 1, content), [1], "a block twice");
         table.give_whole(1);
         assert!(table.file(1).is_some() && table.is_wasteful(1));
         assert_eq!((table.fate(1, 0), table.freeing(Level::Ram)), (Fate::Keep, 0));

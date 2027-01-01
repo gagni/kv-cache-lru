@@ -17,8 +17,7 @@ use crate::tiers::s3::S3;
 use crate::tiers::seal::Seal;
 use crate::tiers::{Id, Tier, transfer};
 use serde_json::json;
-use std::collections::{HashMap, HashSet};
-use std::fs::File;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -40,19 +39,21 @@ impl Store {
     pub fn start(config: Config, key: Option<&str>) -> io::Result<Arc<Store>> {
         let refused = |reason: String| io::Error::new(io::ErrorKind::InvalidInput, reason);
         let seal = Seal::new(key).map_err(|reason| refused(format!("KV_CACHE_LRU_KEY: {reason}")))?;
+        let meta = Meta::open(&config.dir)?;
         let mut tiers = Tiers::default();
         if let Some(disk) = &config.disk {
             let tier = Disk::open(config.dir.join("contents"), disk.min_free.0)?;
-            tiers.disk = Some(measured(Level::Disk, Box::new(tier), &seal)?);
+            tiers.disk = Some(opened(Level::Disk, Box::new(tier), &seal)?);
         }
         if let Some(s3) = &config.s3 {
             if s3.encrypt && !seal.encrypts() {
                 return Err(refused("s3.encrypt needs KV_CACHE_LRU_KEY, 64 hexadecimal digits".into()));
             }
-            tiers.s3 = Some(measured(Level::S3, Box::new(S3::connect(s3)?), &seal)?);
+            let tier = S3::connect(&s3.url, &format!("kv-cache-lru/{}", meta.daemon()?))?;
+            tiers.s3 = Some(opened(Level::S3, Box::new(tier), &seal)?);
         }
         let clock = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
-        let store = Store::open(config, tiers, seal, Arc::new(clock))?;
+        let store = Store::open(config, meta, tiers, seal, Arc::new(clock))?;
         let (running, stop) = channel();
         let cleaner = store.clone();
         store.keep_thread(thread::Builder::new().name("cleaner".into()).spawn(move || cleaner.clean(&stop))?);
@@ -61,12 +62,8 @@ impl Store {
     }
 
     /// A store over the levels it is given; `tick` is called by whoever opens it.
-    pub fn open(config: Config, tiers: Tiers, seal: Seal, clock: Clock) -> io::Result<Arc<Store>> {
-        std::fs::create_dir_all(&config.dir)?;
-        let lock = File::create(config.dir.join("lock"))?;
-        lock.try_lock().map_err(|_| io::Error::new(io::ErrorKind::AddrInUse, "another daemon uses this folder"))?;
-        let meta = Meta::open(&config.dir.join("index.sqlite"))?;
-        let mut speeds = [Speed { latency: 0.0, bytes_per_second: f64::INFINITY }; LEVELS];
+    pub fn open(config: Config, meta: Meta, tiers: Tiers, seal: Seal, clock: Clock) -> io::Result<Arc<Store>> {
+        let mut speeds = [Speed::UNKNOWN; LEVELS];
         let (rewrite, to_rewrite) = channel();
         let (mut lower, mut rewrites) = ([const { None }; LEVELS], [Some(rewrite), None, None]);
         let mut queues = vec![(Level::Ram, 1, to_rewrite)];
@@ -98,7 +95,6 @@ impl Store {
             changed: Condvar::new(),
             threads: Mutex::default(),
             cleaner: Mutex::default(),
-            _lock: lock,
             metrics: Metrics::new(),
         });
         store.recover()?;
@@ -117,13 +113,16 @@ impl Store {
     fn recover(&self) -> io::Result<()> {
         let mut state = self.lock();
         let packs = state.meta.packs()?;
-        for level in Level::Ram.below().iter().copied() {
-            let ours = packs.iter().filter(|pack| pack.level == level);
-            let listed = match self.tier(level).map(|tier| (tier, tier.list())) {
+        let mut places: BTreeSet<(Level, &str)> = packs.iter().map(|pack| (pack.level, &*pack.bucket)).collect();
+        // the buckets with a name too: a daemon that lost its metadata may have left packs there
+        places.extend(Level::Ram.below().iter().filter_map(|level| Some((*level, self.tier(*level)?.named()?))));
+        for (level, bucket) in places {
+            let ours = packs.iter().filter(|pack| pack.level == level && pack.bucket == bucket);
+            let listed = match self.tier(level).map(|tier| (tier, tier.list(bucket))) {
                 None => Some(HashSet::new()),
                 Some((tier, Ok(ids))) => {
                     let known: HashSet<Id> = ours.clone().map(|pack| pack.id).collect();
-                    ids.iter().filter(|id| !known.contains(id)).for_each(|id| tier.delete(*id));
+                    ids.iter().filter(|id| !known.contains(id)).for_each(|id| tier.delete(bucket, *id));
                     Some(HashSet::from_iter(ids))
                 }
                 // what it has is not known: it is believed until it answers
@@ -138,8 +137,8 @@ impl Store {
                     continue;
                 }
                 let blocks = pack.blocks.iter().map(|(digest, length, bytes)| (state.table.enter(*digest, *length), *bytes));
-                let blocks = blocks.collect();
-                state.table.add_pack(level, pack.written, NewPack { id: pack.id, blocks, memory: None });
+                let pack_again = NewPack { id: pack.id, bucket: bucket.into(), blocks: blocks.collect(), memory: None };
+                state.table.add_pack(level, pack.written, pack_again);
             }
         }
         for (id, mut entry, digests) in state.meta.entries()? {
@@ -207,12 +206,19 @@ impl Store {
     }
 }
 
-fn measured(level: Level, tier: Box<dyn Tier>, seal: &Seal) -> io::Result<(Box<dyn Tier>, Speed)> {
-    let speed = transfer::measure(level, &*tier, seal)?;
+/// A level and its speed, measured now when its bucket is known: otherwise, its first content tells it.
+fn opened(level: Level, tier: Box<dyn Tier>, seal: &Seal) -> io::Result<(Box<dyn Tier>, Speed)> {
+    let named = tier.named().is_some();
+    let speed = if named { measure(level, &*tier, &tier.bucket("")?, seal)? } else { Speed::UNKNOWN };
+    Ok((tier, speed))
+}
+
+pub(super) fn measure(level: Level, tier: &dyn Tier, bucket: &str, seal: &Seal) -> io::Result<Speed> {
+    let speed = transfer::measure(level, tier, bucket, seal)?;
     log::info("a level was measured", json!({
         "tier": level.name(),
         "latency_ms": (speed.latency * 1e3 * 10.0).round() / 10.0,
         "mb_per_second": (speed.bytes_per_second / 1e6).round(),
     }));
-    Ok((tier, speed))
+    Ok(speed)
 }

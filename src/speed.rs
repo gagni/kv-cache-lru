@@ -12,6 +12,13 @@ pub struct Speed {
 }
 
 impl Speed {
+    /// Nothing was measured yet: taken for a level that answers at once.
+    pub const UNKNOWN: Speed = Speed { latency: 0.0, bytes_per_second: f64::INFINITY };
+
+    pub fn is_known(&self) -> bool {
+        self.bytes_per_second.is_finite()
+    }
+
     /// From one small load and one large one, in seconds.
     pub fn measured(small_seconds: f64, large_bytes: u64, large_seconds: f64) -> Speed {
         let transfer = (large_seconds - small_seconds).max(large_seconds * 0.1).max(1e-6);
@@ -27,8 +34,8 @@ impl Speed {
             self.latency += WEIGHT * (seconds - self.latency);
             return;
         }
-        let transfer = (seconds - self.latency).max(seconds * 0.1).max(1e-6);
-        self.bytes_per_second += WEIGHT * (bytes as f64 / transfer - self.bytes_per_second);
+        let shown = bytes as f64 / (seconds - self.latency).max(seconds * 0.1).max(1e-6);
+        self.bytes_per_second = if self.is_known() { self.bytes_per_second + WEIGHT * (shown - self.bytes_per_second) } else { shown };
     }
 }
 
@@ -41,6 +48,16 @@ mod tests {
         let speed = Speed::measured(0.05, 100_000_000, 0.55);
         assert!((speed.bytes_per_second - 200e6).abs() < 1.0);
         assert!((speed.seconds(200_000_000) - 1.05).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_first_large_load_tells_a_speed_that_nobody_measured() {
+        let mut speed = Speed::UNKNOWN;
+        assert_eq!(speed.seconds(1 << 40), 0.0);
+        speed.learn(1_000, 0.1);
+        assert!(!speed.is_known());
+        speed.learn(100_000_000, 1.03);
+        assert!(speed.is_known() && (speed.bytes_per_second - 100e6).abs() < 1e6);
     }
 
     #[test]

@@ -819,11 +819,13 @@ dependencies = [
 name = "kv-cache-lru"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "blake3",
  "fastcdc",
  "libc",
  "memmap2",
  "object_store",
+ "percent-encoding",
  "prometheus",
  "ring",
  "rusqlite",
