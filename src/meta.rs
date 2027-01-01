@@ -90,10 +90,11 @@ impl Meta {
     pub fn touch<'a>(&mut self, entries: impl Iterator<Item = (Id, &'a Entry)>) -> io::Result<()> {
         let write = || {
             let batch: Transaction = self.base.transaction()?;
-            let update = "UPDATE entries SET used_ms = ?2, score = ?3, kept_until_ms = ?4, home = ?5 WHERE id = ?1";
+            let update = "UPDATE entries SET used_ms = ?2, score = ?3, kept_until_ms = ?4, home = ?5, tokens = ?6 WHERE id = ?1";
             for (id, entry) in entries {
-                let (used, kept_until) = (entry.used as i64, entry.kept_until as i64);
-                batch.prepare_cached(update)?.execute(params![id as i64, used, entry.score, kept_until, entry.home as i64])?;
+                let (used, kept_until, tokens) = (entry.used as i64, entry.kept_until as i64, entry.tokens as i64);
+                let row = params![id as i64, used, entry.score, kept_until, entry.home as i64, tokens];
+                batch.prepare_cached(update)?.execute(row)?;
             }
             batch.commit()
         };
@@ -238,7 +239,7 @@ mod tests {
         meta.save(u64::MAX, &kept, &[7; 2 * DIGEST]).unwrap();
         meta.save(2, &entry("other", &[(5, 5)]), &[]).unwrap();
         meta.delete(2).unwrap();
-        (kept.used, kept.score, kept.kept_until, kept.home) = (kept.used + 1, 9.5, 11, Level::Disk);
+        (kept.used, kept.score, kept.kept_until, kept.home, kept.tokens) = (kept.used + 1, 9.5, 11, Level::Disk, 30);
         meta.touch([(u64::MAX, &kept)].into_iter()).unwrap();
         let blocks = vec![([3; 16], 20_000, 9_000), ([4; 16], 1, 2)];
         let pack = |id, written| Pack { id, level: Level::S3, bucket: format!("model-{id}"), written, blocks: blocks.clone() };

@@ -3,6 +3,7 @@
 mod blocks;
 mod buckets;
 mod common;
+mod pages;
 
 use common::{Bench, MIB, SPACE, bytes, content, conversation, damage, tokens};
 use kv_cache_lru::policy::Level;

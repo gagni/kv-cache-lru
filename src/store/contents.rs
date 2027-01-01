@@ -28,15 +28,22 @@ const TURN: usize = 1_000;
 type Cut = (Digest, u32);
 
 impl Store {
-    /// The content of a found state, once it is in RAM; waits for it `patience` at most.
+    /// The content of what was found, once it is in RAM; waits for it `patience` at most.
     pub fn content(&self, id: Id, patience: Duration) -> Content {
-        let deadline = Instant::now() + patience;
+        let (deadline, mut asked) = (Instant::now() + patience, false);
         let mut state = self.lock();
         loop {
             let Some(entry) = state.index.get(id) else { return Content::Gone };
             let bytes = entry.bytes;
             match entry.copies[Level::Ram] {
-                Presence::Absent => return Content::Gone,
+                // not brought yet, or others took its place since
+                Presence::Absent => match self.reach(&state, entry, (self.clock)()) {
+                    Some((level, _)) if !asked => {
+                        asked = true;
+                        self.queue_load(&mut state, level, id);
+                    }
+                    _ => return Content::Gone,
+                },
                 Presence::Present => {
                     if let Some(file) = entry.whole.and_then(|pack| state.table.file(pack)) {
                         return Content::Ready(file, bytes);

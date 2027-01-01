@@ -4,9 +4,10 @@ What an engine, an operator and a maintainer can rely on. Presentation and measu
 
 ## Public API
 
-Three surfaces are public: the socket's messages, the C++ client (`clients/cpp/kv_cache_lru.hpp`), and the settings with the command
-line (`kv-cache-lru.example.toml` lists every setting with its default, the README the variables of the environment). The Rust modules,
-the files under `dir` and the objects on S3 are internal.
+Four surfaces are public: the socket's messages, the C++ client (`clients/cpp/kv_cache_lru.hpp`), the Python one
+(`clients/python/kv_cache_lru`, with the options of its storage for SGLang), and the settings with the command line
+(`kv-cache-lru.example.toml` lists every setting with its default, the README the variables of the environment). The Rust modules, the
+files under `dir` and the objects on S3 are internal.
 
 ### Messages
 
@@ -19,6 +20,9 @@ are unsigned 32-bit little-endian integers. Durations are in seconds, `guarantee
 | `reserve` | `tokens`, `bytes` | `ticket`, and the file to write the content in |
 | `commit` | `ticket`, `space`, `owner`, `shared` (1 or 0), `points` (separated by commas), `turn`, `keep`, `read_seconds`; body: the tokens | `id`, `guaranteed_until` (0: no guarantee) |
 | `find` | `space`, `floor`, `limit`, `tokens_per_second`, `keep`; body: the prompt's tokens | `id`, `at`, `tokens`, `bytes`, `level`, `wait`; no `id`: nothing useful |
+| `reserve_pages` | `space`, `before`, `bytes`; body: the digests of the pages before | `ticket`, and the file to write the pages in |
+| `commit_pages` | `ticket`, `space`, `owner`, `before`, `tokens`, `keep`, `read_seconds`; body: the digests of the pages before, then the digest and the bytes of each page | `id`, `guaranteed_until` |
+| `find_pages` | `space`, `before`, `page_tokens`, `tokens_per_second`, `keep`, `use`, `bring` (1 or 0); body: the digests of the pages before, then of those looked for | `pages`, `wait`; body: for each page looked for, the `id` of its content, where it starts there, its bytes (all 0: not there) |
 | `open` | `id`, `wait_ms` | `state`: `ready` with `bytes` and the file, `coming`, or `gone` |
 | `forget` | `owner` | `forgotten`: how many entries |
 | `stats` | | body: JSON |
@@ -38,6 +42,18 @@ A refusal answers `refused`: `too short`, `too large`, `no room` or `invalid req
   `commit` says whether it was granted. Each use renews it, and the next turn of the conversation takes it over.
 - **`read_seconds`** and **`tokens_per_second`** are the engine's own measures. Without them (0) nothing is worth the disk or S3.
 - The file of `open` is for reading only. It stays valid while the engine holds it, even if the entry is deleted.
+
+An engine that cuts its contexts in equal pages uses the operations with `_pages` instead of `reserve`, `commit` and `find`:
+
+- A page is named by 16 bytes, a digest of its tokens and of all those before it in its context. In the bodies, the other numbers are
+  unsigned 64-bit little-endian integers; `open` takes an `id` as 16 hexadecimal digits.
+- **`before`** is the number of pages that come first in the same context: give them all. Pages kept in one `commit_pages` follow each other
+  and leave together, and no later than the ones before them. `reserve_pages` answers `no room` rather than deleting those.
+- **`tokens`** is what the context holds at the end of these pages: it decides at which levels they are kept, with those before them.
+- **`pages`** is how many of the pages looked for, without a hole from the first one on, save the most time (`page_tokens` and
+  `tokens_per_second`; with a speed of 0, all of them are worth it), and **`wait`** the seconds until they are in RAM. The places of the
+  others are given too.
+- **`use`**: those pages and the ones before them count as used, and `keep` guarantees them. **`bring`**: they start to come to RAM.
 
 ### What an engine must do
 

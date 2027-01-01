@@ -10,7 +10,8 @@ through the socket. The contexts outlive the engine, and those on disk or on S3 
 | Engine | State |
 | --- | --- |
 | [Strata](https://github.com/Niko1221/Strata) (DeepSeek V4.1 Flash) | works in our own build, see [Measured](#measured); that change is not published |
-| SGLang, vLLM | not connected yet: they keep their caches by pages, for which the daemon has no operation today |
+| [SGLang](#sglang) | a storage for its HiCache, without a change to SGLang; tested on a processor, not yet with a card |
+| vLLM | not connected yet |
 
 ## What it does
 
@@ -125,6 +126,46 @@ if (client.find(prompt, already_have, prompt.size() - 1, tokens_per_second, -1, 
     load(content.data(), content.size(), found.at);
 ```
 
+An engine that cuts its contexts in pages names each one by a digest of its tokens and of all those before, and asks which ones are
+there and worth loading. The Python client, [`clients/python/kv_cache_lru`](clients/python/kv_cache_lru/client.py), needs the standard
+library alone:
+
+```python
+client = Client('/run/kv-cache-lru/kv.sock')
+client.keep_pages(space, [(digest, [buffer]), ...], before, tokens=..., read_seconds=...)   # those that follow `before`
+found = client.find_pages(space, digests, page_tokens=64, tokens_per_second=5_000, use=True, bring=True)
+for place, buffer in zip(found.places[:found.worth], buffers):
+    client.read(place.content, [(place.at, [buffer])], wait=10)
+```
+
+### SGLang
+
+[`kv_cache_lru.hicache`](clients/python/kv_cache_lru/hicache.py) is a storage that SGLang loads by itself. Put `clients/python` in its
+`PYTHONPATH`, mount the daemon's socket, and add to its command line:
+
+```bash
+--enable-hierarchical-cache --hicache-mem-layout page_first_direct --hicache-io-backend direct \
+--hicache-storage-backend dynamic --hicache-storage-backend-extra-config '{
+  "backend_name": "kv-cache-lru", "module_path": "kv_cache_lru.hicache", "class_name": "KvCacheLru",
+  "interface_v1": 1, "hicache_storage_pass_prefix_keys": true, "tokens_per_second": 5000}'
+```
+
+| Option | Default | What for |
+| --- | --- | --- |
+| `socket` | `/run/kv-cache-lru/kv.sock` | the daemon |
+| `tokens_per_second` | 5000 | how fast this model reads a prompt: what is worth a place on the disk or S3, and a load from there |
+| `keep` | | seconds for which a context is guaranteed after each use |
+| `tag` | | what else changes the bytes of a page, as other weights under the same name |
+| `readers` | 4 | threads that copy pages |
+
+- It keeps the attention and what goes with it: sliding windows, states of linear attention, the pools of a draft. A context is found as
+  far as all of them are there.
+- SGLang has the recent pages in its own RAM already: a few GiB are enough for the daemon's, give it the disk.
+- Without `hicache_storage_pass_prefix_keys`, each turn of a long conversation counts as a short context.
+- With the other layouts, and for the states that SGLang gives whole (Qwen4's), each page goes through a copy.
+- It refuses at the start the pools it cannot keep: those without bytes of their own, and with several cards the ones that each rank has for
+  itself beside an attention they share (multi-head latent attention).
+
 ## Measured
 
 ### With an engine
@@ -176,12 +217,28 @@ slower than zstd, then on a disk that is too small, and in RAM last. Other engin
 
 `clients/cpp/speed.cpp` times a daemon from an engine's side.
 
+### With the pages of SGLang
+
+On the same server (2027-01-01), the storages called as SGLang's controller does, on pages of 64 tokens with the size of each model's
+attention, full of noise. Medians of 5; `file` and `fast_file` are SGLang's own storages.
+
+| 16,384 tokens, 256 pages | `file` | `fast_file` | `fast_file`, 4 readers | kv-cache-lru |
+| --- | ---: | ---: | ---: | ---: |
+| Muse Glimmer 1.5 30B (218 MB) from the disk | 712 ms | 596 ms | 169 ms | 89 ms |
+| the same from memory | 122 ms | 46 ms | 20 ms | 24 ms |
+| Qwen4 35B-A3B (268 MB) from the disk | 920 ms | 733 ms | 207 ms | 100 ms |
+| the same from memory | 146 ms | 43 ms | 19 ms | 22 ms |
+| 100,000 tokens looked up | 4.8 ms | 5.8 ms | 4.6 ms | 2.0 ms |
+
+`tests/integration/sglang/speed.py` gives them. Both models were never served with it: no card was free for that.
+
 Not measured: S3 at a cloud provider. The S3 level was checked against two local servers, one of which checks the signatures.
 
 ## Develop
 
 ```bash
-npm run test:ci                        # clippy, unit and integration tests (the C++ client included)
+npm run test:ci                        # clippy, unit and integration tests (the C++ and Python clients included)
+KV_CACHE_LRU=target/release/kv-cache-lru npm run test:sglang    # its storage, in an environment that has SGLang
 npm run remote -- <host> [test|build]  # the same on another machine over SSH
 KV_CACHE_LRU_TEST_S3_URL=s3://... npm run test:s3    # makes buckets of its own there, and deletes them
 ```
@@ -192,7 +249,8 @@ KV_CACHE_LRU_TEST_S3_URL=s3://... npm run test:s3    # makes buckets of its own 
 | `src/store/` | the entries, the room of each level, the moves, the cleaner |
 | `src/blocks/` | how contents are cut, compressed, put together, and the table of the blocks and of their packs |
 | `src/tiers/` | RAM (memfd), disk, S3, encryption |
-| `src/server.rs`, `src/wire.rs` | the socket and its messages |
+| `src/server/`, `src/wire.rs` | the socket and its messages |
+| `clients/` | the C++ and Python clients, and the storage for SGLang |
 | `migrations/` | the SQLite metadata |
 | `scripts/` | the checks and the daemon on another machine, over SSH |
 

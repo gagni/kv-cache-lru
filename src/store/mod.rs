@@ -1,22 +1,24 @@
-//! The entries of every engine and where they are. The requests of the engines end here; `contents.rs` cuts what they
-//! bring and gives what they ask for, `room.rs` decides what leaves a level, `moves.rs` carries the contents
-//! between levels, `packs.rs` keeps the files of those outside RAM, `cleaner.rs` applies the durations.
+//! The entries of every engine and where they are. The requests of the engines end here, those about pages in `pages.rs`;
+//! `contents.rs` cuts what they bring and gives what they ask for, `room.rs` decides what leaves a level, `moves.rs`
+//! carries the contents between levels, `packs.rs` keeps the files of those outside RAM, `cleaner.rs` applies the durations.
 
 mod cleaner;
 mod contents;
 mod moves;
 mod packs;
+mod pages;
 mod room;
 mod start;
 mod stats;
 
+pub use pages::{AskPages, FoundPages, Page, PutPages};
 pub use start::Tiers;
 pub use stats::{LevelStats, Stats};
 
 use crate::blocks::table::Table;
 use crate::config::Config;
 use crate::digest::{self, Prefixes};
-use crate::index::{Copies, Entry, Index, Point, Presence};
+use crate::index::{Entry, Index, Point, Presence};
 use crate::meta::Meta;
 use crate::metrics::Metrics;
 use crate::policy::{LEVELS, Level, Policy, score_after_use};
@@ -135,19 +137,20 @@ pub enum Refusal {
 impl Store {
     /// A content of `bytes` bytes is about to come: room is made, and its memory given to be written.
     pub fn reserve(&self, tokens: u64, bytes: u64) -> Result<(Id, File), Refusal> {
-        let refuse = |refusal: Refusal, what| {
-            self.metrics.refusals.with_label_values(&[what]).inc();
-            Err(refusal)
-        };
         if tokens < self.policies[0].min_tokens {
-            return refuse(Refusal::TooShort, "short context");
+            return self.refuse(Refusal::TooShort, "short context");
         }
+        self.allot(bytes, f64::INFINITY)
+    }
+
+    /// The room of a content, at the cost of scores lower than `score` only.
+    fn allot(&self, bytes: u64, score: f64) -> Result<(Id, File), Refusal> {
         if bytes > self.policies[0].max || bytes == 0 {
-            return refuse(Refusal::TooLarge, "large context");
+            return self.refuse(Refusal::TooLarge, "large context");
         }
-        let (mut state, roomy) = self.make_room(self.lock(), Level::Ram, bytes, f64::INFINITY, PATIENCE);
+        let (mut state, roomy) = self.make_room(self.lock(), Level::Ram, bytes, score, PATIENCE);
         if !roomy {
-            return refuse(Refusal::NoRoom, "no room");
+            return self.refuse(Refusal::NoRoom, "no room");
         }
         state.promised[0] += bytes;
         drop(state);
@@ -155,7 +158,7 @@ impl Store {
         let mut state = self.lock();
         let Ok((shared, file)) = allocated else {
             state.promised[0] -= bytes;
-            return refuse(Refusal::NoRoom, "no memory");
+            return self.refuse(Refusal::NoRoom, "no memory");
         };
         let id = loop {
             let id = ram::random_id();
@@ -165,6 +168,11 @@ impl Store {
         };
         state.reserved.insert(id, (file, bytes));
         Ok((id, shared))
+    }
+
+    fn refuse<T>(&self, refusal: Refusal, what: &str) -> Result<T, Refusal> {
+        self.metrics.refusals.with_label_values(&[what]).inc();
+        Err(refusal)
     }
 
     /// The engine gave up before it had written the content.
@@ -184,7 +192,7 @@ impl Store {
             return Err(Refusal::Invalid);
         };
         let Some((written, bytes)) = self.lock().reserved.remove(&id) else { return Err(Refusal::Invalid) };
-        let (blocks, whole) = self.take_in(&written, bytes).map_err(|_| Refusal::Invalid)?;
+        let content = self.take_in(&written, bytes).map_err(|_| Refusal::Invalid)?;
         let prefixes = Prefixes::new(tokens);
         let files = prefixes.files();
         let point = |position| Point { position, digest: prefixes.at(position), file: files[(position / digest::FILE) as usize] };
@@ -197,22 +205,9 @@ impl Store {
             tokens: length,
             turn: put.turn.unwrap_or(length),
             points: points.into_iter().map(point).collect(),
-            bytes,
-            blocks: blocks.into(),
-            whole,
             read_seconds: put.read_seconds,
-            created: now,
-            used: now,
-            score: 0.0,
-            kept_until: 0,
-            home: Level::Ram,
-            copies: Copies::NONE,
-            leaving: None,
-            next_try: 0,
-            late: false,
-            space: put.space,
+            ..Entry::arrived(put.space, bytes, content, now)
         };
-        entry.copies[Level::Ram] = Presence::Present;
         let mut state = self.lock();
         // the earlier states of this conversation, or the same common start: their uses and their guarantee pass on
         let (mut earlier, mut before, mut lower) = (Vec::new(), None, false);

@@ -1,5 +1,6 @@
 /target
 /node_modules
 /.cache
+__pycache__
 # the state of our own servers
 /SSH_WORK.md

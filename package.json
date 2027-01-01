@@ -8,6 +8,7 @@
     "test:scripts": "node --test --test-concurrency=2 tests/unit/*.test.mjs",
     "test:integration": "cargo test --test tiers --test daemon",
     "test:s3": "cargo test --test s3 -- --ignored --nocapture",
+    "test:sglang": "KV_CACHE_LRU=${KV_CACHE_LRU:-target/release/kv-cache-lru} PYTHONPATH=clients/python${PYTHONPATH:+:$PYTHONPATH} python3 -B -m unittest discover tests/integration/sglang",
     "test:ci": "cargo clippy --all-targets -- -D warnings && npm test",
     "remote": "node scripts/remote.mjs",
     "deploy": "node scripts/deploy.mjs"

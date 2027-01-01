@@ -1,5 +1,7 @@
 //! The requests of the engines, from the socket to the store. One thread a connection; an engine keeps its own open.
 
+mod pages;
+
 use crate::log;
 use crate::store::{Ask, Content, Put, Refusal, Store};
 use crate::tiers::{self, Id};
@@ -17,7 +19,8 @@ use std::time::{Duration, Instant};
 /// The longest an engine can wait for a content in one request.
 const LONGEST_WAIT: u64 = 60_000;
 
-const OPS: &[&str] = &["reserve", "commit", "find", "open", "forget", "stats"];
+const OPS: &[&str] =
+    &["reserve", "commit", "find", "reserve_pages", "commit_pages", "find_pages", "open", "forget", "stats"];
 
 /// What is sent back: the fields, the body, and the descriptor of a content.
 type Answer = (Fields, Vec<u8>, Option<Arc<File>>);
@@ -87,6 +90,9 @@ impl Connection<'_> {
             "reserve" => self.reserve(fields),
             "commit" => self.commit(frame, request),
             "find" => Ok(self.find(frame, request)),
+            "reserve_pages" => self.reserve_pages(frame),
+            "commit_pages" => self.commit_pages(frame, request),
+            "find_pages" => self.find_pages(frame, request),
             "open" => self.open(fields),
             "forget" => {
                 let forgotten = self.store.forget(fields.text("owner"));
@@ -110,16 +116,18 @@ impl Connection<'_> {
 
     fn reserve(&mut self, fields: &Fields) -> Result<Answer, Refusal> {
         let bytes = fields.number("bytes").ok_or(Refusal::Invalid)?;
-        let (ticket, file) = self.store.reserve(fields.number("tokens").ok_or(Refusal::Invalid)?, bytes)?;
+        Ok(self.give(self.store.reserve(fields.number("tokens").ok_or(Refusal::Invalid)?, bytes)?))
+    }
+
+    /// A reservation, which the connection holds until it is used up.
+    fn give(&mut self, (ticket, file): (Id, File)) -> Answer {
         self.tickets.push(ticket);
-        Ok((Fields::default().with("ticket", tiers::name(ticket)), Vec::new(), Some(Arc::new(file))))
+        (Fields::default().with("ticket", tiers::name(ticket)), Vec::new(), Some(Arc::new(file)))
     }
 
     fn commit(&mut self, frame: &Frame, request: &str) -> Result<Answer, Refusal> {
         let fields = &frame.fields;
-        let ticket = tiers::id(fields.text("ticket")).ok_or(Refusal::Invalid)?;
-        let at = self.tickets.iter().position(|ours| *ours == ticket).ok_or(Refusal::Invalid)?;
-        self.tickets.swap_remove(at);
+        let ticket = self.ticket(fields)?;
         let put = Put {
             space: fields.text("space").into(),
             owner: fields.text("owner").into(),
@@ -137,6 +145,13 @@ impl Connection<'_> {
         }));
         let fields = Fields::default().with("id", tiers::name(ticket)).with("guaranteed_until", kept_until);
         Ok((fields, Vec::new(), None))
+    }
+
+    /// The reservation that a request uses up.
+    fn ticket(&mut self, fields: &Fields) -> Result<Id, Refusal> {
+        let ticket = tiers::id(fields.text("ticket")).ok_or(Refusal::Invalid)?;
+        let at = self.tickets.iter().position(|ours| *ours == ticket).ok_or(Refusal::Invalid)?;
+        Ok(self.tickets.swap_remove(at))
     }
 
     fn find(&self, frame: &Frame, request: &str) -> Answer {

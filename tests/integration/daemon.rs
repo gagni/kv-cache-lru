@@ -1,4 +1,4 @@
-//! The daemon as it runs: its settings file, its socket, its metrics, its stop and its restart, and the C++ client.
+//! The daemon as it runs: its settings file, its socket, its metrics, its stop and its restart, and its clients.
 
 #[path = "common/daemon.rs"]
 mod common;
@@ -116,14 +116,9 @@ fn a_folder_has_one_daemon() {
     assert!(String::from_utf8_lossy(&second.stderr).contains("another daemon"));
 }
 
-#[test]
-fn the_cpp_client_keeps_and_finds_and_follows_a_restart() {
-    let daemon = Daemon::start(tempfile::tempdir().unwrap());
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("clients/cpp/check.cpp");
-    let program = daemon.dir.path().join("check");
-    let flags = ["-std=c++17", "-O1", "-Wall", "-Wextra", "-Werror", "-pthread", "-o"];
-    assert!(Command::new("c++").args(flags).arg(&program).arg(&source).status().unwrap().success());
-    let started = Command::new(&program).arg(daemon.socket()).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn();
+/// Runs the program that checks a client, and restarts the daemon in the middle.
+fn check_client(daemon: Daemon, program: &mut Command) {
+    let started = program.arg(daemon.socket()).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn();
     let mut check = started.unwrap();
     let mut said = String::new();
     BufReader::new(check.stdout.as_mut().unwrap()).read_line(&mut said).unwrap();
@@ -131,4 +126,20 @@ fn the_cpp_client_keeps_and_finds_and_follows_a_restart() {
     let _daemon = Daemon::start(daemon.stop());
     check.stdin.as_mut().unwrap().write_all(b"\n").unwrap();
     assert!(check.wait().unwrap().success());
+}
+
+#[test]
+fn the_cpp_client_keeps_and_finds_and_follows_a_restart() {
+    let daemon = Daemon::start(tempfile::tempdir().unwrap());
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("clients/cpp/check.cpp");
+    let program = daemon.dir.path().join("check");
+    let flags = ["-std=c++17", "-O1", "-Wall", "-Wextra", "-Werror", "-pthread", "-o"];
+    assert!(Command::new("c++").args(flags).arg(&program).arg(&source).status().unwrap().success());
+    check_client(daemon, &mut Command::new(&program));
+}
+
+#[test]
+fn the_python_client_keeps_and_finds_pages_and_follows_a_restart() {
+    let program = Path::new(env!("CARGO_MANIFEST_DIR")).join("clients/python/check.py");
+    check_client(Daemon::start(tempfile::tempdir().unwrap()), Command::new("python3").arg("-B").arg(program));
 }

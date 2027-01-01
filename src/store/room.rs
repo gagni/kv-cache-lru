@@ -155,7 +155,9 @@ impl Store {
     }
 
     fn admits(&self, state: &State, entry: &Entry, level: Level) -> bool {
-        let load_seconds = state.speeds[level as usize].seconds(entry.bytes);
+        let speed = state.speeds[level as usize];
+        // the runs of a context come together: one that is refused for the latency would leave a hole between the others
+        let load_seconds = if entry.is_pages() { entry.bytes as f64 / speed.bytes_per_second } else { speed.seconds(entry.bytes) };
         self.policies[level as usize].admits(entry.tokens, entry.bytes, entry.read_seconds, load_seconds)
     }
 

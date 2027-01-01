@@ -5,7 +5,7 @@ use crate::digest::Digest;
 use crate::policy::{LEVELS, Level};
 use crate::tiers::Id;
 use std::collections::{BTreeMap, HashMap};
-use std::ops::{Index as At, IndexMut, RangeInclusive};
+use std::ops::{Index as At, IndexMut, Range, RangeInclusive};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,13 +46,14 @@ impl IndexMut<Level> for Copies {
     }
 }
 
-/// Where an engine can start again from.
+/// Where an engine can start again from; in a run of pages, one of them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Point {
+    /// Of a page: where it ends in the content.
     pub position: u64,
-    /// Of the tokens before the position.
+    /// Of the tokens before the position; of a page, the one that the engine gave it.
     pub digest: Digest,
-    /// Where it is filed: the digest of the tokens before the last multiple of `digest::FILE`.
+    /// Where it is filed: the digest of the tokens before the last multiple of `digest::FILE`. Pages are not filed.
     pub file: Digest,
 }
 
@@ -66,7 +67,8 @@ pub struct Entry {
     /// A start many conversations have in common.
     pub shared: bool,
     pub tokens: u64,
-    /// The point that tells which conversation it is: a later state with the same tokens up to there replaces it.
+    /// The point that tells which conversation it is: a later state with the same tokens up to there replaces it. 0 for a run
+    /// of pages, which is no state: nothing replaces it.
     pub turn: u64,
     /// In the order of their positions.
     pub points: Vec<Point>,
@@ -93,9 +95,49 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// A content that has just come in RAM: its blocks, and the pack that gives it whole. Its owner, its points and its worth
+    /// are for the caller to tell.
+    pub fn arrived(space: String, bytes: u64, (blocks, whole): (Vec<BlockId>, Option<Id>), now: u64) -> Entry {
+        let mut copies = Copies::NONE;
+        copies[Level::Ram] = Presence::Present;
+        Entry {
+            space,
+            owner: String::new(),
+            shared: false,
+            tokens: 0,
+            turn: 0,
+            points: Vec::new(),
+            bytes,
+            blocks: blocks.into(),
+            whole,
+            read_seconds: 0.0,
+            created: now,
+            used: now,
+            score: 0.0,
+            kept_until: 0,
+            home: Level::Ram,
+            copies,
+            leaving: None,
+            next_try: 0,
+            late: false,
+        }
+    }
+
     /// Whether it can be sent away: it is neither leaving already nor on its way to RAM.
     pub fn is_settled(&self) -> bool {
         self.leaving.is_none() && self.copies[Level::Ram] != Presence::Arriving
+    }
+
+    /// Whether it is a run of pages.
+    pub fn is_pages(&self) -> bool {
+        self.turn == 0
+    }
+
+    /// Where a page is in the content.
+    pub fn page(&self, digest: &Digest) -> Option<Range<u64>> {
+        let at = self.points.iter().position(|point| point.digest == *digest).filter(|_| self.is_pages())?;
+        let start = at.checked_sub(1).map_or(0, |before| self.points[before].position);
+        Some(start..self.points[at].position)
     }
 }
 
@@ -104,7 +146,7 @@ impl Entry {
 struct Space {
     /// How many points are at each position, file by file.
     files: HashMap<Digest, BTreeMap<u64, u32>>,
-    /// The entries that can start again after some tokens, by the digest of those tokens.
+    /// The entries that can start again after some tokens, by the digest of those tokens, and those that have a page.
     holders: HashMap<Digest, Vec<Id>>,
 }
 
@@ -118,7 +160,9 @@ impl Index {
     pub fn insert(&mut self, id: Id, entry: Entry) {
         let space = self.spaces.entry(entry.space.clone()).or_default();
         for point in &entry.points {
-            *space.files.entry(point.file).or_default().entry(point.position).or_default() += 1;
+            if !entry.is_pages() {
+                *space.files.entry(point.file).or_default().entry(point.position).or_default() += 1;
+            }
             space.holders.entry(point.digest).or_default().push(id);
         }
         self.entries.insert(id, entry);
@@ -127,7 +171,7 @@ impl Index {
     pub fn remove(&mut self, id: Id) -> Option<Entry> {
         let entry = self.entries.remove(&id)?;
         if let Some(space) = self.spaces.get_mut(&entry.space) {
-            entry.points.iter().for_each(|point| space.remove(id, point));
+            entry.points.iter().for_each(|point| space.remove(id, point, !entry.is_pages()));
             if space.holders.is_empty() {
                 self.spaces.remove(&entry.space);
             }
@@ -162,15 +206,15 @@ impl Index {
         filed.flat_map(|positions| positions.range(within.clone()).map(|(position, _)| *position)).collect()
     }
 
-    /// The entries of `space` that can start again after the tokens with this digest.
+    /// The entries of `space` that can start again after the tokens with this digest, or that have this page.
     pub fn holders(&self, space: &str, digest: &Digest) -> &[Id] {
         self.spaces.get(space).and_then(|space| space.holders.get(digest)).map_or(&[], |ids| ids)
     }
 }
 
 impl Space {
-    fn remove(&mut self, id: Id, point: &Point) {
-        if let Some(positions) = self.files.get_mut(&point.file) {
+    fn remove(&mut self, id: Id, point: &Point, filed: bool) {
+        if let Some(positions) = self.files.get_mut(&point.file).filter(|_| filed) {
             match positions.get_mut(&point.position) {
                 Some(count) if *count > 1 => *count -= 1,
                 _ => drop(positions.remove(&point.position)),
@@ -235,6 +279,21 @@ pub mod tests {
         assert!(index.positions("c", FILES, 0..=100).is_empty());
         assert!(index.positions("a", FILES, RangeInclusive::new(11, 10)).is_empty());
         assert!(index.positions("a", &[[1; 16]], 0..=100).is_empty(), "the file of another prompt");
+    }
+
+    #[test]
+    fn pages_are_found_one_by_one_and_never_as_a_state() {
+        let mut index = Index::default();
+        let run = Entry { turn: 0, ..entry("a", &[(400, 1), (1_000, 2)]) };
+        assert_eq!([1, 2, 3].map(|page| run.page(&[page; 16])), [Some(0..400), Some(400..1_000), None]);
+        assert_eq!(entry("a", &[(400, 1)]).page(&[1; 16]), None, "the state after some tokens is no page");
+        index.insert(1, run);
+        index.insert(2, entry("a", &[(400, 3)]));
+        assert_eq!(index.holders("a", &[2; 16]), [1]);
+        assert_eq!(index.positions("a", FILES, 0..=2_000), [400]);
+        index.remove(1);
+        assert_eq!(index.positions("a", FILES, 0..=2_000), [400], "the position of the other one");
+        assert!(index.holders("a", &[2; 16]).is_empty());
     }
 
     #[test]
