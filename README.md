@@ -11,6 +11,7 @@ through the socket. The contexts outlive the engine, and those on disk or on S3 
 | --- | --- |
 | [Strata](https://github.com/Niko1221/Strata) (DeepSeek V4.1 Flash) | works in our own build, see [Measured](#measured); that change is not published |
 | [SGLang](#sglang) | a storage for its HiCache, without a change to SGLang; tested on a processor, not yet with a card |
+| [loco](https://github.com/gagni/loco) (Bienenelfe-Mini, LFM3, Qwen, on a processor) | an option of its server, `store=unix:<socket>`, see [Measured](#conversations-of-loco); not in its published release yet |
 | vLLM | not connected yet |
 
 ## What it does
@@ -126,6 +127,9 @@ if (client.find(prompt, already_have, prompt.size() - 1, tokens_per_second, -1, 
     load(content.data(), content.size(), found.at);
 ```
 
+`client.keep(state, bytes, write)` does without the copy: `write` fills the daemon's memory itself, in the thread that calls, and the
+call says whether the content is kept. `client.answers()` tells whether a daemon is there.
+
 An engine that cuts its contexts in pages names each one by a digest of its tokens and of all those before, and asks which ones are
 there and worth loading. The Python client, [`clients/python/kv_cache_lru`](clients/python/kv_cache_lru/client.py), needs the standard
 library alone:
@@ -231,6 +235,21 @@ attention, full of noise. Medians of 5; `file` and `fast_file` are SGLang's own 
 | 100,000 tokens looked up | 4.8 ms | 5.8 ms | 4.6 ms | 2.0 ms |
 
 `tests/integration/sglang/speed.py` gives them. Both models were never served with it: no card was free for that.
+
+### Conversations of loco
+
+Bienenelfe-Mini (experts in 2 bits, attention in 8) on 6 cores of the same server (2027-01-01), one conversation in the engine's
+memory: each turn of 40 tokens comes after another conversation took its place. What it waits besides the reading of those 40
+tokens: the state found, loaded and copied in the engine. Medians of 5; "its files" is loco's own store, a directory.
+
+| | read again | its files, from memory | from the disk | kv-cache-lru, from memory | from the disk |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2,000 tokens | 2.5 s | 38 ms | 156 ms | 36 ms | 51 ms |
+| 8,000 tokens | 9.7 s | 61 ms | 205 ms | 40 ms | 73 ms |
+| 32,000 tokens | 61 s | 204 ms | 606 ms | 103 ms | 169 ms |
+| room on the disk in the end | | | 2,245 MB | | 730 MB |
+
+After a restart of the engine, they come back from the disk in the same time.
 
 Not measured: S3 at a cloud provider. The S3 level was checked against two local servers, one of which checks the signatures.
 

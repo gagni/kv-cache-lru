@@ -43,11 +43,25 @@ int main(int argc, char** argv) {
     found.id = "00000000000000ff";
     CHECK(client.open(found, 0, content) == kv_cache_lru::Fetch::gone);
 
+    // a content written straight into the daemon's memory; one that could not be written is not kept, and holds nothing up
+    kv_cache_lru::State longer;
+    longer.tokens.assign(tokens.begin(), tokens.begin() + 2500);
+    longer.owner = "someone";
+    longer.read_s = 25;
+    const auto write = [&](uint8_t* to) { return std::memcpy(to, expected.data(), expected.size()) != nullptr; };
+    CHECK(!client.keep(longer, expected.size(), [](uint8_t*) { return false; }));
+    CHECK(client.find(tokens, 0, 2999, 100, -1, found) && found.at == 2000);
+    CHECK(client.keep(longer, expected.size(), write));
+    CHECK(client.find(tokens, 0, 2999, 100, -1, found) && found.at == 2500 && found.bytes == expected.size());
+    CHECK(client.open(found, 1000, content) == kv_cache_lru::Fetch::ready);
+    CHECK(content.size() == expected.size() && std::memcmp(content.data(), expected.data(), expected.size()) == 0);
+    CHECK(client.answers());
+
     // the daemon restarts here (tests/integration/daemon.rs): the next call finds it again at once
     std::puts("kept");
     std::fflush(stdout);
     CHECK(std::getchar() == '\n');
-    CHECK(client.find(tokens, 0, 2999, 100, -1, found) && found.at == 2000 && found.level == "disk");
+    CHECK(client.find(tokens, 0, 2999, 100, -1, found) && found.at == 2500 && found.level == "disk");
 
     // a daemon that does not answer makes one call wait, not the next ones
     const std::string silent = std::string(argv[1]) + ".silent";
@@ -67,6 +81,7 @@ int main(int argc, char** argv) {
     kv_cache_lru::State lost;
     lost.tokens = {1, 2, 3};
     lost.content.resize(10);
+    CHECK(!alone.answers() && !alone.keep(longer, expected.size(), write));
     alone.keep(std::move(lost));
     CHECK(!alone.find(tokens, 0, 2999, 100, -1, found) && alone.flush(1000));
     std::puts("ok");

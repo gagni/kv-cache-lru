@@ -102,6 +102,12 @@ class Connection {
     Connection(const Connection&) = delete;
     Connection& operator=(const Connection&) = delete;
 
+    // What was reserved on this connection and not committed is given back with it.
+    void drop() {
+        if (fd_ >= 0) close(fd_);
+        fd_ = -1;
+    }
+
     // Sends a request and waits for its answer, `wait_ms` at most; `file` gets the descriptor that comes with it.
     bool call(const std::string& header, const void* body, size_t bytes, int wait_ms, Fields& answer, int* file = nullptr) {
         if (Clock::now() < retry_ || !connect_(wait_ms)) return false;
@@ -134,10 +140,6 @@ class Connection {
         if (errno == EAGAIN) retry_ = Clock::now() + std::chrono::seconds(5);   // (the time to answer ran out)
         drop();
         return false;
-    }
-    void drop() {
-        if (fd_ >= 0) close(fd_);
-        fd_ = -1;
     }
     bool timeout(int wait_ms) {
         const timeval wait{wait_ms / 1000, (wait_ms % 1000) * 1000};
@@ -196,6 +198,22 @@ class Connection {
     Clock::time_point retry_{};
 };
 
+// The memory of a content to come, mapped to be written; takes the descriptor.
+class Writable {
+ public:
+    Writable(int fd, size_t bytes) : size_(bytes), data_(mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)) { close(fd); }
+    ~Writable() {
+        if (data_ != MAP_FAILED) munmap(data_, size_);
+    }
+    Writable(const Writable&) = delete;
+    Writable& operator=(const Writable&) = delete;
+    uint8_t* data() const { return data_ == MAP_FAILED ? nullptr : (uint8_t*) data_; }
+
+ private:
+    size_t size_;
+    void* data_;
+};
+
 }  // namespace detail
 
 class Client {
@@ -210,6 +228,12 @@ class Client {
         }
         changed_.notify_all();
         sender_.join();
+    }
+
+    // Whether a daemon answers, to tell who starts the engine: nothing below needs one.
+    bool answers() const {
+        detail::Fields answer;
+        return detail::Connection(socket_).call(detail::line("op", "stats"), nullptr, 0, 1000, answer);
     }
 
     // The stored state that saves the most time for these tokens, past the `floor` the engine has already and up to
@@ -258,6 +282,38 @@ class Client {
         changed_.notify_all();
     }
 
+    // The same without a copy of the content in this process: `write` gets a `uint8_t*` to the `bytes` bytes that the daemon
+    // will read, fills them and says whether it could (`state.content` is not used). Waits for the daemon's answer: false when
+    // the state is not kept. Any thread can call it.
+    template <class Write>
+    bool keep(const State& state, size_t bytes, Write&& write) {
+        using detail::line;
+        std::lock_guard<std::mutex> hold(sending_);
+        const int wait_ms = 5000 + (int) (bytes >> 20);   // (the daemon reads the whole content before it answers)
+        detail::Fields answer;
+        int fd = -1;
+        const std::string reserve = line("op", "reserve") + line("tokens", std::to_string(state.tokens.size())) +
+                                    line("bytes", std::to_string(bytes));
+        if (!sends_.call(reserve, nullptr, 0, wait_ms, answer, &fd) || fd < 0) return false;
+        struct Undo {   // what is reserved and not written is given back with the connection
+            detail::Connection* daemon;
+            ~Undo() {
+                if (daemon != nullptr) daemon->drop();
+            }
+        } undo{&sends_};
+        if (!fill(fd, bytes, write)) return false;
+        undo.daemon = nullptr;
+
+        std::string points;
+        for (int64_t point : state.points) points += (points.empty() ? "" : ",") + std::to_string(point);
+        std::string commit = line("op", "commit") + line("ticket", answer["ticket"]) + line("space", space_) +
+                             line("owner", state.owner) + line("shared", state.shared ? "1" : "0") + line("points", points) +
+                             line("read_seconds", state.read_s);
+        if (state.turn >= 0) commit += line("turn", std::to_string(state.turn));
+        if (state.keep_s >= 0) commit += line("keep", state.keep_s);
+        return sends_.call(commit, state.tokens.data(), state.tokens.size() * sizeof(int), wait_ms, answer);
+    }
+
     // Waits until every state was sent, `wait_ms` at most.
     bool flush(int wait_ms) {
         std::unique_lock<std::mutex> hold(lock_);
@@ -282,38 +338,26 @@ class Client {
             if (states_.empty()) return;
             State& state = states_.front();   // (kept in the queue until it is sent: `flush` waits for it)
             hold.unlock();
-            send(state);
+            keep(state, state.content.size(), [&](uint8_t* to) {
+                std::memcpy(to, state.content.data(), state.content.size());
+                return true;
+            });
             hold.lock();
             states_.pop_front();
             changed_.notify_all();
         }
     }
 
-    bool send(const State& state) {
-        using detail::line;
-        detail::Fields answer;
-        int fd = -1;
-        const std::string reserve = line("op", "reserve") + line("tokens", std::to_string(state.tokens.size())) +
-                                    line("bytes", std::to_string(state.content.size()));
-        if (!sends_.call(reserve, nullptr, 0, 5000, answer, &fd) || fd < 0) return false;
-        void* to = mmap(nullptr, state.content.size(), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        close(fd);
-        if (to == MAP_FAILED) return false;
-        std::memcpy(to, state.content.data(), state.content.size());
-        munmap(to, state.content.size());
-
-        std::string points;
-        for (int64_t point : state.points) points += (points.empty() ? "" : ",") + std::to_string(point);
-        std::string commit = line("op", "commit") + line("ticket", answer["ticket"]) + line("space", space_) +
-                             line("owner", state.owner) + line("shared", state.shared ? "1" : "0") + line("points", points) +
-                             line("read_seconds", state.read_s);
-        if (state.turn >= 0) commit += line("turn", std::to_string(state.turn));
-        if (state.keep_s >= 0) commit += line("keep", state.keep_s);
-        return sends_.call(commit, state.tokens.data(), state.tokens.size() * sizeof(int), 5000, answer);
+    // Nothing is mapped any more when this returns: from the commit on, a content does not change.
+    template <class Write>
+    static bool fill(int fd, size_t bytes, Write&& write) {
+        const detail::Writable memory(fd, bytes);
+        return memory.data() != nullptr && write(memory.data());
     }
 
     std::string socket_, space_;
     detail::Connection asks_, sends_;
+    std::mutex sending_;   // who uses `sends_`
     std::mutex lock_;
     std::condition_variable changed_;
     std::deque<State> states_;
